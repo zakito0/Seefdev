@@ -620,6 +620,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn bounded_tree_symlink_before_real_dir_does_not_drop_real_dir() {
+        let dir = tempfile_dir("symlink_before_real");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(dir.join("src"), dir.join("a_alias")).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_dir(dir.join("src"), dir.join("a_alias"))
+            .is_ok()
+            || {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "mklink", "/J"])
+                    .arg(dir.join("a_alias"))
+                    .arg(dir.join("src"))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                seef_api::platform::configure_silent_command(&mut cmd);
+                cmd.status().map(|s| s.success()).unwrap_or(false)
+            };
+
+        if link_created {
+            let entries = build_file_tree_bounded(&dir, 8, 100).unwrap();
+            let rels: Vec<String> = entries
+                .iter()
+                .map(|e| e.relative_path.to_string_lossy().replace('\\', "/"))
+                .collect();
+            assert!(rels.iter().any(|p| p == "src"), "missing real dir src in {rels:?}");
+            assert!(
+                rels.iter().any(|p| p == "src/main.rs"),
+                "missing src/main.rs in {rels:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dangling_symlink_cannot_escape_workspace_root() {
+        let dir = tempfile_dir("dangling_escape");
+        let ws = dir.join("ws");
+        let outside_missing = dir.join("outside_missing");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&outside_missing, ws.join("dangling")).is_ok();
+        #[cfg(windows)]
+        let link_created =
+            std::os::windows::fs::symlink_dir(&outside_missing, ws.join("dangling")).is_ok()
+                || std::os::windows::fs::symlink_file(&outside_missing, ws.join("dangling"))
+                    .is_ok()
+                || {
+                    let mut cmd = std::process::Command::new("cmd");
+                    cmd.args(["/C", "mklink", "/J"])
+                        .arg(ws.join("dangling"))
+                        .arg(&outside_missing)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    seef_api::platform::configure_silent_command(&mut cmd);
+                    cmd.status().map(|s| s.success()).unwrap_or(false)
+                };
+
+        assert!(link_created, "expected symlink or junction creation to succeed in test env");
+        let mgr = WorkspaceManager::new(ws.clone());
+        assert!(resolve_safe_workspace_path(&ws, Path::new("dangling")).is_err());
+        assert!(resolve_safe_workspace_path(&ws, Path::new("dangling/escape.txt")).is_err());
+        assert!(mgr.create_file(Path::new("dangling/escape.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn tempfile_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "seef_ws_{label}_{}_{:?}",

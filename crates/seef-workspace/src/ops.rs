@@ -31,8 +31,13 @@ fn ensure_within_canonical_root(root: &Path, candidate: &Path) -> anyhow::Result
 
     let mut probe = candidate.to_path_buf();
     loop {
-        if probe.exists() {
-            let canon_probe = std::fs::canonicalize(&probe)?;
+        if probe.symlink_metadata().is_ok() {
+            let canon_probe = std::fs::canonicalize(&probe).map_err(|err| {
+                anyhow::anyhow!(
+                    "cannot safely resolve path inside workspace root ({}): {err}",
+                    probe.display()
+                )
+            })?;
             anyhow::ensure!(
                 canon_probe.starts_with(&canon_root),
                 "path escapes workspace root via symlink or canonicalization"

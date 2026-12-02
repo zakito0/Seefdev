@@ -236,10 +236,7 @@ pub(crate) fn build_bounded_walker(root: &Path, max_depth: usize) -> WalkBuilder
             if is_default_ignored_dir(e) {
                 return false;
             }
-            let is_dir_or_link = e
-                .file_type()
-                .is_some_and(|ft| ft.is_dir() || ft.is_symlink());
-            if is_dir_or_link && e.path().is_dir() {
+            if e.file_type().is_some_and(|ft| ft.is_dir() && !ft.is_symlink()) {
                 if let Ok(canon) = std::fs::canonicalize(e.path()) {
                     let mut guard = visited_filter.lock().expect("visited_dirs poisoned");
                     if !guard.insert(canon) {
