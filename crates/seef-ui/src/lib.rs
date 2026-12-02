@@ -1,7 +1,10 @@
 pub mod editor_view;
+pub mod explorer;
+pub mod git_panel;
 pub mod icons;
 pub mod input;
 pub mod minimap;
+pub mod outline_panel;
 pub mod tabs;
 pub mod theme;
 pub mod workspace_view;
@@ -659,6 +662,47 @@ mod tests {
             let full = self.root.join(rel_path);
             std::fs::create_dir_all(&full)?;
             Ok(full)
+        }
+
+        fn list_dir(
+            &self,
+            rel_dir: &Path,
+            include_hidden: bool,
+            _include_ignored: bool,
+        ) -> anyhow::Result<Vec<FileEntry>> {
+            let target = if rel_dir.as_os_str().is_empty() {
+                self.root.clone()
+            } else {
+                self.root.join(rel_dir)
+            };
+            let rel_base = target
+                .strip_prefix(&self.root)
+                .unwrap_or(Path::new(""))
+                .to_path_buf();
+            let depth = rel_base.components().count();
+            let mut items: Vec<_> = std::fs::read_dir(&target)?.flatten().collect();
+            items.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
+            let mut out = Vec::new();
+            for item in items {
+                let name = item.file_name();
+                if !include_hidden && name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = item.path();
+                let is_dir = path.is_dir();
+                let relative_path = if rel_base.as_os_str().is_empty() {
+                    PathBuf::from(&name)
+                } else {
+                    rel_base.join(&name)
+                };
+                out.push(FileEntry {
+                    path,
+                    relative_path,
+                    is_dir,
+                    depth,
+                });
+            }
+            Ok(out)
         }
     }
 
@@ -1327,6 +1371,312 @@ mod tests {
             toast_count >= 3,
             "expected Warning toasts for panicking Git & Syntax providers, got {toast_count}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_lazy_expansion_compact_folders_and_error_propagation() {
+        let dir = std::env::temp_dir().join(format!("seef_ui_exp_modes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/main/java")).unwrap();
+        std::fs::write(dir.join("src/main/java/App.java"), "").unwrap();
+
+        let ws = FsStubWorkspace { root: dir.clone() };
+        let mut state = crate::explorer::ExplorerState::new();
+        state.load_root(&ws);
+        assert_eq!(state.loaded_dir_count(), 1); // only root loaded on open!
+
+        // ProjectTree initially shows only root children (`src`) until expanded
+        let tree_rows = state.compute_rows(
+            &ws,
+            &[seef_api::GitFileStatus {
+                relative_path: PathBuf::from("src/main/java/App.java"),
+                staged: None,
+                worktree: Some(seef_api::GitFileStatusKind::Modified),
+            }],
+            &[(dir.join("src/main/java/App.java"), true, true)],
+        );
+        assert_eq!(tree_rows.len(), 1);
+        assert_eq!(tree_rows[0].display_label, "src");
+        assert!(tree_rows[0].has_error);
+        assert!(tree_rows[0].has_warning);
+        assert_eq!(
+            tree_rows[0].git_badge,
+            Some(seef_api::GitFileStatusKind::Modified)
+        );
+
+        // Compact folders collapses src -> main -> java into one row
+        state.set_view_mode(crate::explorer::ExplorerViewMode::CompactFolders);
+        let compact_rows =
+            state.compute_rows(&ws, &[], &[(dir.join("src/main/java/App.java"), true, false)]);
+        assert!(
+            compact_rows
+                .iter()
+                .any(|r| r.display_label == "src/main/java" && r.has_error)
+        );
+
+        // Expanding the compacted folder lazily reveals App.java
+        state.toggle_expand(&ws, Path::new("src/main/java"));
+        assert!(state.is_expanded(Path::new("src/main/java")));
+        let expanded_compact = state.compute_rows(&ws, &[], &[]);
+        assert!(
+            expanded_compact
+                .iter()
+                .any(|r| r.display_label == "App.java" && r.depth == 1)
+        );
+
+        // ChangedFiles lists modified files with git badges
+        state.set_view_mode(crate::explorer::ExplorerViewMode::ChangedFiles);
+        let changed_rows = state.compute_rows(
+            &ws,
+            &[seef_api::GitFileStatus {
+                relative_path: PathBuf::from("src/main/java/App.java"),
+                staged: None,
+                worktree: Some(seef_api::GitFileStatusKind::Added),
+            }],
+            &[],
+        );
+        assert_eq!(changed_rows.len(), 1);
+        assert_eq!(
+            changed_rows[0].git_badge,
+            Some(seef_api::GitFileStatusKind::Added)
+        );
+
+        // FlatPackage groups files cleanly by parent folder/package path
+        state.set_view_mode(crate::explorer::ExplorerViewMode::FlatPackage);
+        let flat_rows = state.compute_rows(&ws, &[], &[]);
+        assert!(
+            flat_rows
+                .iter()
+                .any(|r| r.is_dir && r.display_label == "src/main/java")
+        );
+        assert!(
+            flat_rows
+                .iter()
+                .any(|r| !r.is_dir && r.display_label == "App.java")
+        );
+
+        // Outline mode delegates cleanly to outline symbols
+        state.set_outline_symbols(
+            Some(dir.join("src/main/java/App.java")),
+            vec![seef_api::DocumentSymbol {
+                name: "App".to_string(),
+                kind: seef_api::SymbolKind::Class,
+                range: Position { line: 0, col: 0 }..Position { line: 3, col: 1 },
+                children: vec![seef_api::DocumentSymbol {
+                    name: "main".to_string(),
+                    kind: seef_api::SymbolKind::Method,
+                    range: Position { line: 1, col: 4 }..Position { line: 2, col: 5 },
+                    children: Vec::new(),
+                }],
+            }],
+        );
+        state.set_view_mode(crate::explorer::ExplorerViewMode::Outline);
+        let outline_rows = state.compute_rows(&ws, &[], &[]);
+        assert_eq!(outline_rows.len(), 2);
+        assert_eq!(outline_rows[0].display_label, "App");
+        assert_eq!(outline_rows[0].depth, 0);
+        assert_eq!(outline_rows[1].display_label, "main");
+        assert_eq!(outline_rows[1].depth, 1);
+
+        // invalidate_and_reload_expanded re-reads root and expanded dirs only
+        state.set_view_mode(crate::explorer::ExplorerViewMode::CompactFolders);
+        std::fs::write(dir.join("src/main/java/Helper.java"), "").unwrap();
+        state.invalidate_and_reload_expanded(&ws);
+        let reloaded = state.compute_rows(&ws, &[], &[]);
+        assert!(reloaded.iter().any(|r| r.display_label == "Helper.java"));
+
+        // Collapse all resets expanded state
+        state.collapse_all();
+        assert!(!state.is_expanded(Path::new("src/main/java")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_panel_refresh_stage_unstage_and_commit() {
+        use std::sync::Mutex;
+
+        struct MockGitPanelProvider {
+            statuses: Mutex<Vec<seef_api::GitFileStatus>>,
+            commits: Mutex<Vec<String>>,
+        }
+
+        impl seef_api::GitProvider for MockGitPanelProvider {
+            fn status_summary(&self) -> anyhow::Result<seef_api::GitStatusSummary> {
+                Ok(seef_api::GitStatusSummary::default())
+            }
+            fn gutter_diffs(
+                &self,
+                _path: &Path,
+                _text: &str,
+            ) -> anyhow::Result<Vec<seef_api::GutterDiff>> {
+                Ok(Vec::new())
+            }
+            fn file_statuses(&self) -> anyhow::Result<Vec<seef_api::GitFileStatus>> {
+                Ok(self.statuses.lock().unwrap().clone())
+            }
+            fn stage_path(&self, file_path: &Path) -> anyhow::Result<()> {
+                let mut guard = self.statuses.lock().unwrap();
+                for s in guard.iter_mut() {
+                    if s.relative_path == file_path {
+                        s.staged = s.worktree.take();
+                    }
+                }
+                Ok(())
+            }
+            fn unstage_path(&self, file_path: &Path) -> anyhow::Result<()> {
+                let mut guard = self.statuses.lock().unwrap();
+                for s in guard.iter_mut() {
+                    if s.relative_path == file_path {
+                        s.worktree = s.staged.take();
+                    }
+                }
+                Ok(())
+            }
+            fn commit_staged(&self, message: &str) -> anyhow::Result<String> {
+                anyhow::ensure!(!message.trim().is_empty(), "empty commit message");
+                let mut guard = self.statuses.lock().unwrap();
+                let has_staged = guard.iter().any(|s| s.staged.is_some());
+                anyhow::ensure!(has_staged, "nothing staged");
+                guard.retain(|s| !(s.staged.is_some() && s.worktree.is_none()));
+                for s in guard.iter_mut() {
+                    s.staged = None;
+                }
+                self.commits.lock().unwrap().push(message.to_string());
+                Ok("deadbeef".to_string())
+            }
+        }
+
+        let git = MockGitPanelProvider {
+            statuses: Mutex::new(vec![seef_api::GitFileStatus {
+                relative_path: PathBuf::from("src/lib.rs"),
+                staged: None,
+                worktree: Some(seef_api::GitFileStatusKind::Modified),
+            }]),
+            commits: Mutex::new(Vec::new()),
+        };
+
+        let mut panel = crate::git_panel::GitPanelState::new();
+        panel.refresh(Some(&git));
+        assert_eq!(panel.worktree_entries().len(), 1);
+        assert_eq!(panel.staged_entries().len(), 0);
+
+        panel.stage(&git, Path::new("src/lib.rs")).unwrap();
+        assert_eq!(panel.worktree_entries().len(), 0);
+        assert_eq!(panel.staged_entries().len(), 1);
+
+        panel.unstage(&git, Path::new("src/lib.rs")).unwrap();
+        assert_eq!(panel.worktree_entries().len(), 1);
+        assert_eq!(panel.staged_entries().len(), 0);
+
+        panel.stage(&git, Path::new("src/lib.rs")).unwrap();
+        panel.commit_message = "feat: test commit".to_string();
+        let oid = panel.commit(&git).unwrap();
+        assert_eq!(oid, "deadbeef");
+        assert!(panel.commit_message.is_empty());
+        assert!(panel.statuses.is_empty());
+        assert!(panel.last_error.is_none());
+    }
+
+    #[test]
+    fn outline_panel_refresh_and_flattened_rows_with_tiered_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubOutlineSyntax {
+            calls: AtomicUsize,
+        }
+
+        impl SyntaxProvider for StubOutlineSyntax {
+            fn language_for_path(&self, _path: &Path) -> Option<String> {
+                Some("Rust".to_string())
+            }
+            fn highlight_buffer(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<seef_api::HighlightSpan> {
+                Vec::new()
+            }
+            fn folding_ranges(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<seef_api::FoldRange> {
+                Vec::new()
+            }
+            fn document_symbols(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<seef_api::DocumentSymbol> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                vec![seef_api::DocumentSymbol {
+                    name: "Engine".to_string(),
+                    kind: seef_api::SymbolKind::Struct,
+                    range: Position { line: 0, col: 0 }..Position { line: 4, col: 1 },
+                    children: vec![seef_api::DocumentSymbol {
+                        name: "run".to_string(),
+                        kind: seef_api::SymbolKind::Method,
+                        range: Position { line: 2, col: 4 }..Position { line: 3, col: 5 },
+                        children: Vec::new(),
+                    }],
+                }]
+            }
+            fn on_buffer_edited(
+                &self,
+                _id: BufferId,
+                _old_rev: seef_api::Revision,
+                _new_rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _edits: &[seef_api::TextEdit],
+                _text: &str,
+            ) {
+            }
+            fn clear_buffer(&self, _id: BufferId) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("seef_ui_outline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.rs");
+        std::fs::write(&small, "struct Engine {}\n").unwrap();
+        let large = dir.join("large.rs");
+        std::fs::write(&large, "fn a() {}\n".repeat(30)).unwrap();
+
+        let syntax = StubOutlineSyntax {
+            calls: AtomicUsize::new(0),
+        };
+        let mut outline = crate::outline_panel::OutlinePanelState::new();
+
+        let small_buf =
+            TextBuffer::open_file_with_thresholds(BufferId(801), &small, LineEnding::Lf, 1000, 5000)
+                .unwrap();
+        outline.refresh(Some(&syntax), Some(&small_buf));
+        assert_eq!(syntax.calls.load(Ordering::SeqCst), 1);
+        let rows = outline.flattened_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Engine");
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[1].name, "run");
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[1].line, 2);
+        assert_eq!(rows[1].col, 4);
+
+        // Tiered large file skips Full symbol extraction cleanly
+        let large_buf =
+            TextBuffer::open_file_with_thresholds(BufferId(802), &large, LineEnding::Lf, 50, 5000)
+                .unwrap();
+        outline.refresh(Some(&syntax), Some(&large_buf));
+        assert_eq!(syntax.calls.load(Ordering::SeqCst), 1);
+        assert!(outline.flattened_rows().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
