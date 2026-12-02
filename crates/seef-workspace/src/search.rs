@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
@@ -8,7 +8,8 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
-use seef_api::SearchMatch;
+use seef_api::{FileEntry, SearchMatch};
+use tokio_util::sync::CancellationToken;
 
 pub type IndexedCorpus = Vec<(PathBuf, Vec<u8>)>;
 
@@ -250,4 +251,93 @@ pub fn search_workspace(
     matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
     matches.truncate(max_results);
     Ok(matches)
+}
+
+/// Streams fuzzy file-finder batches over a bounded `flume` channel,
+/// respecting `max_depth`, `max_files`, symlink cycle guards, and cancellation.
+pub fn stream_fuzzy_find_cancellable(
+    root: PathBuf,
+    query: String,
+    limit: usize,
+    max_depth: usize,
+    max_files: usize,
+) -> (flume::Receiver<Vec<FileEntry>>, Arc<AtomicBool>) {
+    let (tx, rx) = flume::bounded(256);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let token = CancellationToken::new();
+
+    if limit == 0 || max_depth == 0 || max_files == 0 {
+        return (rx, cancel);
+    }
+
+    let cancel_bg = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        let builder = crate::tree::build_bounded_walker(&root, max_depth);
+
+        let mut scored: Vec<(i64, FileEntry)> = Vec::new();
+        let mut visited_files = 0usize;
+
+        for result in builder.build() {
+            if cancel_bg.load(Ordering::Relaxed) {
+                token.cancel();
+            }
+            if token.is_cancelled() || tx.is_disconnected() {
+                cancel_bg.store(true, Ordering::Relaxed);
+                token.cancel();
+                return;
+            }
+
+            let dent = match result {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if dent.depth() == 0 || !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            visited_files += 1;
+            if visited_files > max_files {
+                break;
+            }
+
+            let path = dent.path().to_path_buf();
+            let relative_path = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+            let rel_str = relative_path.to_string_lossy();
+            if let Some(score) = crate::fuzzy::fuzzy_match_score(&query, &rel_str) {
+                scored.push((
+                    score,
+                    FileEntry {
+                        path,
+                        relative_path,
+                        is_dir: false,
+                        depth: dent.depth().saturating_sub(1),
+                    },
+                ));
+            }
+        }
+
+        if cancel_bg.load(Ordering::Relaxed) {
+            token.cancel();
+        }
+        if token.is_cancelled() || scored.is_empty() {
+            return;
+        }
+
+        scored.sort_by(|(sa, ea), (sb, eb)| {
+            sb.cmp(sa)
+                .then_with(|| ea.relative_path.cmp(&eb.relative_path))
+        });
+        scored.truncate(limit);
+
+        let entries: Vec<FileEntry> = scored.into_iter().map(|(_, e)| e).collect();
+        for chunk in entries.chunks(32) {
+            if cancel_bg.load(Ordering::Relaxed) {
+                token.cancel();
+            }
+            if token.is_cancelled() || tx.send(chunk.to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    (rx, cancel)
 }

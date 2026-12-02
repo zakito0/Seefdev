@@ -53,6 +53,8 @@ grep-searcher = "0.1"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 notify = "7"
+trash = "5"
+tokio-util = "0.7"
 toml = "0.8"
 lasso = { version = "0.7", features = ["multi-threaded"] }
 directories = "6.0"
