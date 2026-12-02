@@ -3,6 +3,7 @@ pub mod explorer;
 pub mod git_panel;
 pub mod icons;
 pub mod input;
+pub mod layout;
 pub mod minimap;
 pub mod outline_panel;
 pub mod tabs;
@@ -17,7 +18,7 @@ use gpui::{
     size,
 };
 use seef_api::{
-    BufferId, CommandRegistry, Config, EventBus, GitProvider, LspProvider, Renderer,
+    BufferId, CommandRegistry, Config, EventBus, GitProvider, LspProvider, Renderer, SessionStore,
     SyntaxProvider, TerminalProvider, Theme, WorkspaceProvider,
 };
 use seef_core::TextBuffer;
@@ -73,6 +74,7 @@ pub struct UiLaunchConfig {
     pub lsp: Option<Arc<dyn LspProvider>>,
     pub terminal: Option<Arc<dyn TerminalProvider>>,
     pub git: Option<Arc<dyn GitProvider>>,
+    pub session_store: Option<Arc<dyn SessionStore>>,
     pub workspace_factory: Option<WorkspaceFactory>,
     pub git_factory: Option<GitFactory>,
     pub terminal_factory: Option<TerminalFactory>,
@@ -134,6 +136,9 @@ pub fn launch_gui(launch: UiLaunchConfig) -> anyhow::Result<()> {
                         launch.git_factory,
                         launch.terminal_factory,
                     );
+                    if let Some(store) = launch.session_store {
+                        view.attach_session_store(store, window, cx);
+                    }
                     view
                 })
             },
@@ -1840,5 +1845,392 @@ mod tests {
         assert!(outline.flattened_rows().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn test_workbench_docks_zen_mode_bottom_tabs_and_right_sidebar(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(800), "fn main() {}\n", LineEnding::Lf);
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf, config, theme, bus, commands, None, None, None, None, None, window, cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws, window, cx| {
+            assert!(!ws.zen_mode());
+            assert!(!ws.right_sidebar_visible());
+            ws.toggle_right_sidebar(cx);
+            assert!(ws.right_sidebar_visible());
+
+            ws.resize_left_sidebar(300.0, cx);
+            assert!((ws.left_sidebar_width() - 300.0).abs() < f32::EPSILON);
+
+            ws.toggle_zen_mode(window, cx);
+            assert!(ws.zen_mode());
+            assert!(!ws.sidebar_visible());
+            assert!(!ws.right_sidebar_visible());
+            assert!(!ws.terminal_visible());
+
+            ws.toggle_zen_mode(window, cx);
+            assert!(!ws.zen_mode());
+            assert!(ws.right_sidebar_visible()); // restored!
+        });
+    }
+
+    #[test]
+    fn layout_dock_state_clamping_zen_and_api_roundtrip() {
+        use crate::layout::{
+            BOTTOM_MAX_HEIGHT, BOTTOM_MIN_HEIGHT, BottomDockTab, DockState, LEFT_MAX_WIDTH,
+            LEFT_MIN_WIDTH, LeftSidebarTab, RIGHT_MAX_WIDTH, RIGHT_MIN_WIDTH, RightSidebarTab,
+            adjust_split_ratios,
+        };
+
+        let mut dock = DockState::default();
+        dock.set_left_width(10.0);
+        assert!((dock.left_width - LEFT_MIN_WIDTH).abs() < f32::EPSILON);
+        dock.set_left_width(2000.0);
+        assert!((dock.left_width - LEFT_MAX_WIDTH).abs() < f32::EPSILON);
+        dock.set_left_width(f32::NAN);
+        assert!((dock.left_width - LEFT_MAX_WIDTH).abs() < f32::EPSILON);
+
+        dock.set_right_width(20.0);
+        assert!((dock.right_width - RIGHT_MIN_WIDTH).abs() < f32::EPSILON);
+        dock.set_right_width(999.0);
+        assert!((dock.right_width - RIGHT_MAX_WIDTH).abs() < f32::EPSILON);
+
+        dock.set_bottom_height(10.0);
+        assert!((dock.bottom_height - BOTTOM_MIN_HEIGHT).abs() < f32::EPSILON);
+        dock.set_bottom_height(999.0);
+        assert!((dock.bottom_height - BOTTOM_MAX_HEIGHT).abs() < f32::EPSILON);
+
+        dock.left_tab = LeftSidebarTab::SourceControl;
+        dock.right_tab = RightSidebarTab::Inspector;
+        dock.bottom_tab = BottomDockTab::Problems;
+        dock.bottom_visible = true;
+        dock.bottom_maximized = true;
+
+        let api = dock.to_api();
+        let restored = DockState::from_api(&api);
+        assert_eq!(restored.left_tab, LeftSidebarTab::SourceControl);
+        assert_eq!(restored.right_tab, RightSidebarTab::Inspector);
+        assert_eq!(restored.bottom_tab, BottomDockTab::Problems);
+        assert!(restored.bottom_maximized);
+
+        let mut ratios = vec![0.5, 0.5];
+        adjust_split_ratios(&mut ratios, 0, 0.45);
+        assert!((ratios[0] - 0.90).abs() < 1e-4);
+        assert!((ratios[1] - 0.10).abs() < 1e-4);
+    }
+
+    #[gpui::test]
+    fn workbench_bottom_tabs_maximize_minimap_compact_folders_and_toasts(cx: &mut TestAppContext) {
+        use crate::layout::{BottomDockTab, LeftSidebarTab, RightSidebarTab};
+        use seef_api::ToastLevel;
+
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(810), "fn demo() {}\n", LineEnding::Lf);
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf,
+                config,
+                theme,
+                Arc::clone(&bus),
+                commands,
+                None,
+                None,
+                None,
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws, window, cx| {
+            assert!(!ws.bottom_dock_visible());
+            ws.set_bottom_dock_tab(BottomDockTab::Problems, window, cx);
+            assert!(ws.bottom_dock_visible());
+            assert_eq!(ws.bottom_dock_tab(), BottomDockTab::Problems);
+            assert!(!ws.terminal_visible());
+
+            ws.toggle_bottom_dock_maximized(cx);
+            assert!(ws.bottom_dock_maximized());
+            ws.toggle_bottom_dock_maximized(cx);
+            assert!(!ws.bottom_dock_maximized());
+
+            ws.set_right_sidebar_tab(RightSidebarTab::Inspector, cx);
+            assert!(ws.right_sidebar_visible());
+            assert_eq!(ws.right_sidebar_tab(), RightSidebarTab::Inspector);
+
+            ws.set_left_sidebar_tab(LeftSidebarTab::SourceControl, cx);
+            assert!(ws.sidebar_visible());
+            assert_eq!(ws.left_sidebar_tab(), LeftSidebarTab::SourceControl);
+
+            let minimap_before = ws
+                .active_editor()
+                .unwrap()
+                .read(cx)
+                .config()
+                .editor
+                .show_minimap;
+            ws.handle_workspace_action(EditorAction::ToggleMinimap, window, cx);
+            let minimap_after = ws
+                .active_editor()
+                .unwrap()
+                .read(cx)
+                .config()
+                .editor
+                .show_minimap;
+            assert_ne!(minimap_before, minimap_after);
+
+            ws.handle_workspace_action(EditorAction::ToggleCompactFolders, window, cx);
+        });
+
+        bus.publish(CoreEvent::NotificationToast {
+            level: ToastLevel::Warning,
+            message: "test toast".to_string(),
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |ws, _| {
+            assert!(ws.toast_count() >= 1);
+        });
+    }
+
+    #[gpui::test]
+    fn workbench_session_restore_auto_save_and_streaming_cancel(cx: &mut TestAppContext) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use seef_api::{SessionStore, WorkspaceSessionState};
+
+        struct MemSessionStore {
+            sessions: Mutex<HashMap<PathBuf, WorkspaceSessionState>>,
+            recent: Mutex<Vec<PathBuf>>,
+        }
+
+        impl SessionStore for MemSessionStore {
+            fn load_session(&self, root: &Path) -> WorkspaceSessionState {
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .get(root)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            fn save_session(&self, root: &Path, state: &WorkspaceSessionState) -> anyhow::Result<()> {
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(root.to_path_buf(), state.clone());
+                Ok(())
+            }
+            fn recent_workspaces(&self) -> Vec<PathBuf> {
+                self.recent.lock().unwrap().clone()
+            }
+            fn record_recent_workspace(&self, root: &Path) -> anyhow::Result<()> {
+                let mut rec = self.recent.lock().unwrap();
+                rec.retain(|p| p != root);
+                rec.insert(0, root.to_path_buf());
+                Ok(())
+            }
+        }
+
+        struct StreamingCancelWs {
+            root: PathBuf,
+            last_cancel: Mutex<Option<Arc<AtomicBool>>>,
+        }
+
+        impl WorkspaceProvider for StreamingCancelWs {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn list_entries(&self) -> anyhow::Result<Vec<FileEntry>> {
+                FsStubWorkspace {
+                    root: self.root.clone(),
+                }
+                .list_entries()
+            }
+            fn fuzzy_find(&self, query: &str, limit: usize) -> anyhow::Result<Vec<FileEntry>> {
+                FsStubWorkspace {
+                    root: self.root.clone(),
+                }
+                .fuzzy_find(query, limit)
+            }
+            fn search_text(&self, _: &str, _: usize) -> anyhow::Result<Vec<SearchMatch>> {
+                Ok(Vec::new())
+            }
+            fn list_dir(
+                &self,
+                rel_dir: &Path,
+                include_hidden: bool,
+                include_ignored: bool,
+            ) -> anyhow::Result<Vec<FileEntry>> {
+                FsStubWorkspace {
+                    root: self.root.clone(),
+                }
+                .list_dir(rel_dir, include_hidden, include_ignored)
+            }
+            fn stream_fuzzy_find(
+                &self,
+                query: &str,
+                limit: usize,
+            ) -> (flume::Receiver<Vec<FileEntry>>, Arc<AtomicBool>) {
+                let (tx, rx) = flume::unbounded();
+                let cancel = Arc::new(AtomicBool::new(false));
+                *self.last_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+                if let Ok(hits) = self.fuzzy_find(query, limit)
+                    && !hits.is_empty()
+                {
+                    let _ = tx.send(hits);
+                }
+                (rx, cancel)
+            }
+        }
+
+        let dir_a = std::env::temp_dir().join(format!("seef_ui_sess_a_{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("seef_ui_sess_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("a.rs");
+        let file_b = dir_b.join("b.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+        std::fs::write(&file_b, "fn b() {}\n").unwrap();
+
+        let (bus, commands, mut config, theme) = test_harness();
+        config.editor.auto_save_delay_ms = Some(50);
+
+        let store = Arc::new(MemSessionStore {
+            sessions: Mutex::new(HashMap::new()),
+            recent: Mutex::new(Vec::new()),
+        });
+        let ws_a_impl = Arc::new(StreamingCancelWs {
+            root: dir_a.clone(),
+            last_cancel: Mutex::new(None),
+        });
+        let ws_a: Arc<dyn WorkspaceProvider> = ws_a_impl.clone();
+        let ws_factory: WorkspaceFactory =
+            Arc::new(|root| Arc::new(FsStubWorkspace { root }) as Arc<dyn WorkspaceProvider>);
+
+        let buf = TextBuffer::open_file_tiered(BufferId(820), &file_a, LineEnding::Lf).unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            let mut ws = WorkspaceView::new(
+                buf,
+                config,
+                theme,
+                Arc::clone(&bus),
+                commands,
+                None,
+                Some(ws_a),
+                None,
+                None,
+                None,
+                window,
+                cx,
+            );
+            ws.set_factories(Some(ws_factory), None, None);
+            ws.attach_session_store(store.clone(), window, cx);
+            ws
+        });
+
+        view.update_in(visual_cx, |ws, window, cx| {
+            // Streaming FuzzyFinder cancellation when query changes
+            ws.open_overlay(OverlayMode::FuzzyFinder, cx);
+            ws.set_overlay_query("a".to_string(), cx);
+            let first_cancel = ws_a_impl.last_cancel.lock().unwrap().clone().unwrap();
+            assert!(!first_cancel.load(Ordering::Relaxed));
+            ws.set_overlay_query("missing".to_string(), cx);
+            assert!(first_cancel.load(Ordering::Relaxed));
+            ws.open_overlay(OverlayMode::None, cx);
+
+            // Resize & open right sidebar in dir_a -> persisted in SessionStore
+            ws.toggle_right_sidebar(cx);
+            ws.resize_left_sidebar(340.0, cx);
+
+            // Switch to dir_b (clean), open file_b, then switch back to dir_a -> restores dock + a.rs!
+            ws.switch_workspace(dir_b.clone(), window, cx);
+            ws.open_file_tab(file_b.clone(), window, cx).unwrap();
+            ws.switch_workspace(dir_a.clone(), window, cx);
+
+            assert!(ws.right_sidebar_visible());
+            assert!((ws.left_sidebar_width() - 340.0).abs() < f32::EPSILON);
+
+            // afterDelay auto-save test
+            let ed = ws.active_editor().unwrap().clone();
+            ed.update(cx, |e, cx| {
+                e.handle_action(EditorAction::InsertText("// autosaved\n".into()), cx);
+                assert!(e.buffer().is_dirty());
+            });
+        });
+
+        // Process CoreEvent::BufferEdited -> schedule auto-save timer, then advance simulated clock
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(60));
+        cx.run_until_parked();
+        let disk_text = std::fs::read_to_string(&file_a).unwrap();
+        assert!(
+            disk_text.contains("// autosaved"),
+            "expected afterDelay auto-save to flush to disk, got: {disk_text:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[gpui::test]
+    fn workbench_shortcuts_and_zen_chord(cx: &mut TestAppContext) {
+        assert_eq!(
+            crate::input::action_for_command_id("view.zen_mode"),
+            EditorAction::ToggleZenMode
+        );
+        assert_eq!(
+            crate::input::action_for_command_id("view.toggle_right_sidebar"),
+            EditorAction::ToggleRightSidebar
+        );
+        assert_eq!(
+            crate::input::action_for_command_id("view.toggle_bottom_dock"),
+            EditorAction::ToggleBottomDock
+        );
+        assert_eq!(
+            crate::input::action_for_command_id("view.toggle_minimap"),
+            EditorAction::ToggleMinimap
+        );
+        assert_eq!(
+            crate::input::action_for_command_id("explorer.compact_folders"),
+            EditorAction::ToggleCompactFolders
+        );
+
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(830), "hello", LineEnding::Lf);
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf, config, theme, bus, commands, None, None, None, None, None, window, cx,
+            )
+        });
+
+        #[cfg(target_os = "macos")]
+        let chord_keys = "cmd-k z";
+        #[cfg(not(target_os = "macos"))]
+        let chord_keys = "ctrl-k z";
+
+        visual_cx.simulate_keystrokes(chord_keys);
+        view.read_with(visual_cx, |ws, cx| {
+            assert!(ws.zen_mode(), "Primary+K Z chord should toggle Zen Mode");
+            assert_eq!(
+                ws.active_editor().unwrap().read(cx).buffer().snapshot().text(),
+                "hello",
+                "chord 'z' must not type into active editor"
+            );
+        });
+
+        visual_cx.simulate_keystrokes(chord_keys);
+        view.read_with(visual_cx, |ws, _| {
+            assert!(!ws.zen_mode());
+        });
     }
 }

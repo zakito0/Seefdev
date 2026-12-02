@@ -27,6 +27,11 @@ pub enum EditorAction {
     NewFile,
     NewFolder,
     CloseTab,
+    ToggleZenMode,
+    ToggleRightSidebar,
+    ToggleBottomDock,
+    ToggleMinimap,
+    ToggleCompactFolders,
     DispatchCommand(String),
 }
 
@@ -45,6 +50,11 @@ impl EditorAction {
                 | Self::NewFile
                 | Self::NewFolder
                 | Self::CloseTab
+                | Self::ToggleZenMode
+                | Self::ToggleRightSidebar
+                | Self::ToggleBottomDock
+                | Self::ToggleMinimap
+                | Self::ToggleCompactFolders
         )
     }
 }
@@ -110,6 +120,11 @@ pub fn action_for_command_id(command_id: &str) -> EditorAction {
         "workspace.new_folder" => EditorAction::NewFolder,
         "editor.split" => EditorAction::SplitPane,
         "terminal.toggle" => EditorAction::ToggleTerminal,
+        "view.zen_mode" => EditorAction::ToggleZenMode,
+        "view.toggle_right_sidebar" => EditorAction::ToggleRightSidebar,
+        "view.toggle_bottom_dock" => EditorAction::ToggleBottomDock,
+        "view.toggle_minimap" => EditorAction::ToggleMinimap,
+        "explorer.compact_folders" => EditorAction::ToggleCompactFolders,
         other => EditorAction::DispatchCommand(other.to_string()),
     }
 }
@@ -155,6 +170,22 @@ pub fn map_keystroke_to_action(
     let mods = to_api_modifiers(&keystroke.modifiers);
     let key = keystroke.key.as_str();
     let primary = mods.matches_primary();
+
+    let has_printable_key_char = keystroke
+        .key_char
+        .as_deref()
+        .is_some_and(|c| !c.is_empty() && !c.chars().all(char::is_control));
+
+    if primary && mods.alt && !mods.shift && !has_printable_key_char {
+        match key {
+            "b" => return Some(EditorAction::ToggleRightSidebar),
+            "j" => return Some(EditorAction::ToggleBottomDock),
+            "m" => return Some(EditorAction::ToggleMinimap),
+            "c" => return Some(EditorAction::ToggleCompactFolders),
+            "z" => return Some(EditorAction::ToggleZenMode),
+            _ => {}
+        }
+    }
 
     if primary && !mods.alt {
         match key {

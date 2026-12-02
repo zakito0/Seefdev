@@ -90,6 +90,43 @@ impl ExplorerState {
         self.expanded_dirs.contains(&key)
     }
 
+    pub fn expanded_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
+        dirs.sort();
+        dirs
+    }
+
+    pub fn expand_dir(&mut self, ws: &dyn WorkspaceProvider, rel_dir: &Path) {
+        let key = clean_rel_path(rel_dir);
+        if key.as_os_str().is_empty() {
+            return;
+        }
+        self.expanded_dirs.insert(key.clone());
+        if !self.dir_children.contains_key(&key) {
+            let entries = ws
+                .list_dir(&key, self.show_hidden, self.show_ignored)
+                .unwrap_or_default();
+            self.dir_children.insert(key, entries);
+        }
+    }
+
+    pub fn expand_ancestors(&mut self, ws: &dyn WorkspaceProvider, rel_path: &Path) {
+        let mut ancestors = Vec::new();
+        let mut current = rel_path.parent();
+        while let Some(parent) = current {
+            let clean = clean_rel_path(parent);
+            if clean.as_os_str().is_empty() {
+                break;
+            }
+            ancestors.push(clean);
+            current = parent.parent();
+        }
+        ancestors.reverse();
+        for dir in ancestors {
+            self.expand_dir(ws, &dir);
+        }
+    }
+
     pub fn set_outline_symbols(
         &mut self,
         active_path: Option<PathBuf>,
@@ -103,10 +140,23 @@ impl ExplorerState {
     pub fn load_root(&mut self, ws: &dyn WorkspaceProvider) {
         self.dir_children.clear();
         self.expanded_dirs.clear();
-        let entries = ws
-            .list_dir(Path::new(""), self.show_hidden, self.show_ignored)
-            .unwrap_or_default();
-        self.dir_children.insert(PathBuf::new(), entries);
+        match ws.list_dir(Path::new(""), self.show_hidden, self.show_ignored) {
+            Ok(entries) => {
+                self.dir_children.insert(PathBuf::new(), entries);
+            }
+            Err(_) => {
+                // Fallback for minimal WorkspaceProvider stubs that only implement `list_entries`.
+                let all = ws.list_entries().unwrap_or_default();
+                let mut by_parent: HashMap<PathBuf, Vec<FileEntry>> = HashMap::new();
+                for entry in all {
+                    let rel = clean_rel_path(&entry.relative_path);
+                    let parent = rel.parent().map(clean_rel_path).unwrap_or_default();
+                    by_parent.entry(parent).or_default().push(entry);
+                }
+                self.dir_children = by_parent;
+                self.dir_children.entry(PathBuf::new()).or_default();
+            }
+        }
     }
 
     /// Toggles directory expansion, lazily fetching depth=1 children on demand.
@@ -131,20 +181,31 @@ impl ExplorerState {
     /// Invalidates stale directory caches and re-reads root plus currently expanded directories.
     pub fn invalidate_and_reload_expanded(&mut self, ws: &dyn WorkspaceProvider) {
         self.dir_children.clear();
-        let root_entries = ws
-            .list_dir(Path::new(""), self.show_hidden, self.show_ignored)
-            .unwrap_or_default();
-        self.dir_children.insert(PathBuf::new(), root_entries);
-
-        let expanded: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
-        for dir in expanded {
-            match ws.list_dir(&dir, self.show_hidden, self.show_ignored) {
-                Ok(entries) => {
-                    self.dir_children.insert(dir, entries);
+        match ws.list_dir(Path::new(""), self.show_hidden, self.show_ignored) {
+            Ok(root_entries) => {
+                self.dir_children.insert(PathBuf::new(), root_entries);
+                let expanded: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
+                for dir in expanded {
+                    match ws.list_dir(&dir, self.show_hidden, self.show_ignored) {
+                        Ok(entries) => {
+                            self.dir_children.insert(dir, entries);
+                        }
+                        Err(_) => {
+                            self.expanded_dirs.remove(&dir);
+                        }
+                    }
                 }
-                Err(_) => {
-                    self.expanded_dirs.remove(&dir);
+            }
+            Err(_) => {
+                let all = ws.list_entries().unwrap_or_default();
+                let mut by_parent: HashMap<PathBuf, Vec<FileEntry>> = HashMap::new();
+                for entry in all {
+                    let rel = clean_rel_path(&entry.relative_path);
+                    let parent = rel.parent().map(clean_rel_path).unwrap_or_default();
+                    by_parent.entry(parent).or_default().push(entry);
                 }
+                self.dir_children = by_parent;
+                self.dir_children.entry(PathBuf::new()).or_default();
             }
         }
     }

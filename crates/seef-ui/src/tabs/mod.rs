@@ -154,6 +154,87 @@ impl PaneTree {
         self.leaves.get_mut(&pane_id)
     }
 
+    /// Returns the active editor entity in the currently focused pane, if any.
+    pub fn active_editor(&self) -> Option<&Entity<EditorView>> {
+        let leaf = self.leaves.get(&self.active_pane)?;
+        leaf.tabs.get(leaf.active_tab).map(|t| &t.editor)
+    }
+
+    /// Returns the total number of open tabs across all leaf panes.
+    pub fn total_tabs(&self) -> usize {
+        self.leaves.values().map(|l| l.tabs.len()).sum()
+    }
+
+    /// Returns all `(pane_id, tab_index, editor)` tuples in pre-order traversal.
+    pub fn all_editors(&self) -> Vec<(PaneId, usize, Entity<EditorView>)> {
+        let mut out = Vec::new();
+        for pane_id in self.leaf_ids() {
+            if let Some(leaf) = self.leaves.get(&pane_id) {
+                for (idx, tab) in leaf.tabs.iter().enumerate() {
+                    out.push((pane_id, idx, tab.editor.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the split ratios at `split_path`, if it addresses a `PaneNode::Split`.
+    pub fn split_ratios(&self, split_path: &[usize]) -> Option<Vec<f32>> {
+        let mut node = &self.root;
+        for &idx in split_path {
+            match node {
+                PaneNode::Split { children, .. } => node = children.get(idx)?,
+                PaneNode::Leaf(_) => return None,
+            }
+        }
+        match node {
+            PaneNode::Split { ratios, .. } => Some(ratios.clone()),
+            PaneNode::Leaf(_) => None,
+        }
+    }
+
+    /// Updates the split ratios at `split_path` when lengths match.
+    pub fn set_split_ratios(&mut self, split_path: &[usize], new_ratios: Vec<f32>) {
+        let mut node = &mut self.root;
+        for &idx in split_path {
+            match node {
+                PaneNode::Split { children, .. } => {
+                    let Some(next) = children.get_mut(idx) else {
+                        return;
+                    };
+                    node = next;
+                }
+                PaneNode::Leaf(_) => return,
+            }
+        }
+        if let PaneNode::Split { ratios, children, .. } = node
+            && new_ratios.len() == children.len()
+        {
+            *ratios = new_ratios;
+        }
+    }
+
+    /// Reconstructs a [`PaneTree`] from a [`PaneLayoutSnapshot`].
+    pub fn from_layout_snapshot<F>(snapshot: &PaneLayoutSnapshot, open_editor: &mut F) -> Self
+    where
+        F: FnMut(&Path) -> Option<Entity<EditorView>>,
+    {
+        let mut leaves = HashMap::new();
+        let mut next_id = 1u64;
+        let root = build_node_from_snapshot(snapshot, &mut next_id, &mut leaves, open_editor);
+        let mut tree = Self {
+            root,
+            leaves,
+            active_pane: PaneId(1),
+            next_pane_id: next_id.max(2),
+        };
+        tree.collapse_empty_leaves();
+        if let Some(first) = tree.leaf_ids().into_iter().next() {
+            tree.active_pane = first;
+        }
+        tree
+    }
+
     /// Returns all leaf IDs in deterministic left-to-right / top-to-bottom pre-order.
     pub fn leaf_ids(&self) -> Vec<PaneId> {
         let mut ids = Vec::with_capacity(self.leaves.len());
@@ -660,6 +741,93 @@ fn prune_empty_nodes(
                     ratios: kept_ratios,
                     children: kept_children,
                 })
+            }
+        }
+    }
+}
+
+fn build_node_from_snapshot<F>(
+    snapshot: &PaneLayoutSnapshot,
+    next_id: &mut u64,
+    leaves: &mut HashMap<PaneId, PaneLeaf>,
+    open_editor: &mut F,
+) -> PaneNode
+where
+    F: FnMut(&Path) -> Option<Entity<EditorView>>,
+{
+    match snapshot {
+        PaneLayoutSnapshot::Leaf {
+            tabs,
+            active_tab,
+            pinned_tabs,
+        } => {
+            let id = PaneId(*next_id);
+            *next_id += 1;
+            let mut built_tabs = Vec::new();
+            let mut resolved_active = 0usize;
+            for (orig_idx, path) in tabs.iter().enumerate() {
+                if let Some(editor) = open_editor(path) {
+                    if orig_idx == *active_tab {
+                        resolved_active = built_tabs.len();
+                    }
+                    built_tabs.push(TabItem {
+                        editor,
+                        is_preview: false,
+                        is_pinned: pinned_tabs.contains(&orig_idx),
+                    });
+                }
+            }
+            if resolved_active >= built_tabs.len() {
+                resolved_active = built_tabs.len().saturating_sub(1);
+            }
+            leaves.insert(
+                id,
+                PaneLeaf {
+                    id,
+                    tabs: built_tabs,
+                    active_tab: resolved_active,
+                },
+            );
+            PaneNode::Leaf(id)
+        }
+        PaneLayoutSnapshot::Split {
+            horizontal,
+            ratios,
+            children,
+        } => {
+            if children.is_empty() {
+                return build_node_from_snapshot(
+                    &PaneLayoutSnapshot::default(),
+                    next_id,
+                    leaves,
+                    open_editor,
+                );
+            }
+            let built_children: Vec<PaneNode> = children
+                .iter()
+                .map(|c| build_node_from_snapshot(c, next_id, leaves, open_editor))
+                .collect();
+            let mut normalized_ratios = if ratios.len() == built_children.len() {
+                ratios.clone()
+            } else {
+                vec![1.0 / built_children.len() as f32; built_children.len()]
+            };
+            let sum: f32 = normalized_ratios.iter().sum();
+            if sum > 0.0 {
+                for r in &mut normalized_ratios {
+                    *r /= sum;
+                }
+            } else {
+                normalized_ratios.fill(1.0 / built_children.len() as f32);
+            }
+            PaneNode::Split {
+                axis: if *horizontal {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                },
+                ratios: normalized_ratios,
+                children: built_children,
             }
         }
     }

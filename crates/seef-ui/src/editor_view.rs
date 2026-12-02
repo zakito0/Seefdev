@@ -305,6 +305,31 @@ impl EditorView {
         &self.status_message
     }
 
+    pub(crate) fn complete_save_success(
+        &mut self,
+        job_path: std::path::PathBuf,
+        saved_rev: Revision,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer_id = self.buffer.id();
+        self.buffer.mark_saved(Some(job_path.clone()), saved_rev);
+        self.status_message = format!("Saved {}", job_path.display());
+        if self.buffer.file_tier() == LargeFileTier::Full {
+            if let Some(lsp) = self.lsp.clone() {
+                let saved_path = job_path.clone();
+                let _ = catch_provider_panic(&self.event_bus, "LSP", || {
+                    lsp.notify_buffer_saved(buffer_id, saved_path);
+                });
+            }
+            self.refresh_git_diffs();
+        }
+        self.event_bus.publish(CoreEvent::BufferSaved {
+            id: buffer_id,
+            path: job_path,
+        });
+        cx.notify();
+    }
+
     pub fn event_redraw_count(&self) -> usize {
         self.event_redraw_count
     }
@@ -446,7 +471,6 @@ impl EditorView {
             let mut next_job = Some((target_path, initial_snapshot));
             while let Some((job_path, snapshot)) = next_job {
                 let saved_rev = snapshot.revision();
-                let buffer_id = snapshot.id();
                 let path_for_io = job_path.clone();
                 let write_result = bg
                     .spawn(async move { snapshot.write_to_path(&path_for_io) })
@@ -455,21 +479,7 @@ impl EditorView {
                 let follow_up = this.update(cx, |view, cx| {
                     match write_result {
                         Ok(()) => {
-                            view.buffer.mark_saved(Some(job_path.clone()), saved_rev);
-                            view.status_message = format!("Saved {}", job_path.display());
-                            if view.buffer.file_tier() == LargeFileTier::Full {
-                                if let Some(lsp) = view.lsp.clone() {
-                                    let saved_path = job_path.clone();
-                                    let _ = catch_provider_panic(&view.event_bus, "LSP", || {
-                                        lsp.notify_buffer_saved(buffer_id, saved_path);
-                                    });
-                                }
-                                view.refresh_git_diffs();
-                            }
-                            view.event_bus.publish(CoreEvent::BufferSaved {
-                                id: buffer_id,
-                                path: job_path,
-                            });
+                            view.complete_save_success(job_path, saved_rev, cx);
                         }
                         Err(err) => {
                             tracing::error!(error = %err, "failed to save buffer");
@@ -645,7 +655,12 @@ impl EditorView {
             | EditorAction::OpenFile
             | EditorAction::NewFile
             | EditorAction::NewFolder
-            | EditorAction::CloseTab => {
+            | EditorAction::CloseTab
+            | EditorAction::ToggleZenMode
+            | EditorAction::ToggleRightSidebar
+            | EditorAction::ToggleBottomDock
+            | EditorAction::ToggleMinimap
+            | EditorAction::ToggleCompactFolders => {
                 // Handled by WorkspaceView when mounted inside a workspace shell
             }
         }

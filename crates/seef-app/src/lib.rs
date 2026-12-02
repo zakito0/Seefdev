@@ -98,6 +98,12 @@ pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
         "workspace.fuzzy_find",
         "workspace.search",
         "terminal.toggle",
+        "view.zen_mode",
+        "view.toggle_right_sidebar",
+        "view.toggle_bottom_dock",
+        "view.toggle_minimap",
+        "explorer.compact_folders",
+        "git.commit",
     ] {
         commands.register(Arc::new(BuiltinCommandHandler::new(cmd_id)));
     }
@@ -196,7 +202,7 @@ pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
 
     let buffer_id = BufferId(1);
     let mut initial_buffer = match &args.file_path {
-        Some(path) if path.exists() => TextBuffer::open_file(buffer_id, path, default_le)
+        Some(path) if path.exists() => TextBuffer::open_file_tiered(buffer_id, path, default_le)
             .with_context(|| format!("failed to open {}", path.display()))?,
         Some(path) => TextBuffer::new_with_path(buffer_id, path.clone(), default_le),
         None => TextBuffer::new(buffer_id, default_le),
@@ -248,7 +254,7 @@ pub fn run_smoke_check(args: CliArgs) -> anyhow::Result<()> {
         .commands
         .dispatch("editor.save", serde_json::json!({"smoke_check": true}))?;
 
-    let snap = bundle.initial_buffer.snapshot();
+    let snap = bundle.initial_buffer.text_snapshot();
     tracing::info!(
         lines = snap.len_lines(),
         bytes = snap.len_bytes(),
@@ -312,6 +318,12 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
         #[cfg(not(feature = "terminal"))]
         let terminal_factory: Option<seef_ui::TerminalFactory> = None;
 
+        #[cfg(feature = "workspace")]
+        let session_store: Option<Arc<dyn seef_api::SessionStore>> =
+            Some(Arc::new(seef_workspace::DiskSessionStore::new()));
+        #[cfg(not(feature = "workspace"))]
+        let session_store: Option<Arc<dyn seef_api::SessionStore>> = None;
+
         seef_ui::launch_gui(seef_ui::UiLaunchConfig {
             initial_buffer: bundle.initial_buffer,
             config: bundle.config,
@@ -323,6 +335,7 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
             lsp: bundle.lsp,
             terminal: bundle.terminal,
             git: bundle.git,
+            session_store,
             workspace_factory,
             git_factory,
             terminal_factory,
@@ -438,5 +451,23 @@ mod tests {
         assert!(new_file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_a_builtin_commands_registered_and_smoke_check_uses_text_snapshot() {
+        let readme = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let args = parse_cli_args([OsString::from("seef"), readme.into_os_string()]).unwrap();
+        let bundle = build_app_context(args).unwrap();
+        for cmd in [
+            "view.zen_mode",
+            "view.toggle_right_sidebar",
+            "view.toggle_bottom_dock",
+            "view.toggle_minimap",
+            "explorer.compact_folders",
+            "git.commit",
+        ] {
+            assert!(bundle.commands.has_command(cmd), "missing command {cmd}");
+        }
+        assert!(bundle.initial_buffer.text_snapshot().len_bytes() > 0);
     }
 }
