@@ -8,15 +8,38 @@ use gpui::{
 };
 use seef_api::{
     CommandRegistry, Config, CoreEvent, Diagnostic, DiagnosticSeverity, EventBus, GitProvider,
-    GutterDiff, GutterDiffKind, HighlightSpan, LspProvider, Position, Revision, SyntaxProvider,
-    TextSnapshot, Theme,
+    GutterDiff, GutterDiffKind, HighlightSpan, LargeFileTier, LspProvider, Position, Revision,
+    SyntaxProvider, Theme, ToastLevel,
 };
 use seef_core::TextBuffer;
 
 use crate::input::{EditorAction, map_keystroke_with_keymaps};
+use crate::minimap;
 use crate::theme::to_gpui_rgba;
 
 const LINE_HEIGHT_PX: f32 = 20.0;
+const READ_ONLY_STATUS_MSG: &str = "Read-only streaming file — editing disabled";
+
+fn catch_provider_panic<T>(
+    event_bus: &Arc<dyn EventBus>,
+    provider_name: &str,
+    f: impl FnOnce() -> T,
+) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            tracing::warn!(
+                provider = provider_name,
+                "external provider panicked; isolating failure"
+            );
+            event_bus.publish(CoreEvent::NotificationToast {
+                level: ToastLevel::Warning,
+                message: format!("{provider_name} provider encountered an internal error"),
+            });
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LineWindowCache {
@@ -48,6 +71,8 @@ pub struct EditorView {
     cached_highlights: Option<(Revision, Vec<HighlightSpan>)>,
     cached_gutter_diffs: Vec<GutterDiff>,
     cached_diagnostics: Vec<Diagnostic>,
+    inline_diff_base: Option<String>,
+    inline_diff_base_lines: Option<Vec<String>>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     line_cache: Option<LineWindowCache>,
@@ -152,6 +177,8 @@ impl EditorView {
             cached_highlights: None,
             cached_gutter_diffs: Vec::new(),
             cached_diagnostics: Vec::new(),
+            inline_diff_base: None,
+            inline_diff_base_lines: None,
             focus_handle,
             scroll_handle,
             line_cache: None,
@@ -202,10 +229,72 @@ impl EditorView {
         cx.notify();
     }
 
+    pub fn file_tier(&self) -> LargeFileTier {
+        self.buffer.file_tier()
+    }
+
+    pub fn large_file_banner(&self) -> Option<&'static str> {
+        match self.buffer.file_tier() {
+            LargeFileTier::Full => None,
+            LargeFileTier::LargeEditable => Some(
+                "Large file (>5 MB): Tree-sitter, LSP, Git gutter, and Minimap disabled for responsiveness",
+            ),
+            LargeFileTier::ReadOnlyStreaming => {
+                Some("Read-only streaming mode (>50 MB): edits disabled to protect memory")
+            }
+        }
+    }
+
+    pub fn truncated_line_display(line: &str, max_chars: usize) -> (String, usize) {
+        let mut char_indices = line.char_indices();
+        if let Some((cutoff_byte, _)) = char_indices.nth(max_chars) {
+            let omitted = line[cutoff_byte..].chars().count();
+            (line[..cutoff_byte].to_string(), omitted)
+        } else {
+            (line.to_string(), 0)
+        }
+    }
+
+    pub fn set_inline_diff_base(&mut self, head_text: Option<String>, cx: &mut Context<Self>) {
+        self.inline_diff_base_lines = head_text
+            .as_deref()
+            .map(|text| text.lines().map(str::to_string).collect());
+        self.inline_diff_base = head_text;
+        cx.notify();
+    }
+
+    pub fn inline_diff_base(&self) -> Option<&str> {
+        self.inline_diff_base.as_deref()
+    }
+
+    pub fn is_inline_diff_enabled(&self) -> bool {
+        self.inline_diff_base.is_some()
+    }
+
+    pub fn inline_diff_marker_for_line(&self, line_ix: usize) -> Option<String> {
+        let base_lines = self.inline_diff_base_lines.as_ref()?;
+        let diff = self.cached_gutter_diffs.iter().find(|d| d.line == line_ix)?;
+        match diff.kind {
+            GutterDiffKind::Modified | GutterDiffKind::Deleted => {
+                let old = base_lines.get(line_ix).map(String::as_str).unwrap_or("");
+                let (preview, omitted) = Self::truncated_line_display(old, 80);
+                if omitted > 0 {
+                    Some(format!("- {preview}..."))
+                } else {
+                    Some(format!("- {preview}"))
+                }
+            }
+            GutterDiffKind::Added => None,
+        }
+    }
+
     pub fn language_label(&self) -> String {
         if let Some(syntax) = &self.syntax
             && let Some(path) = self.buffer.path()
-            && let Some(lang) = syntax.language_for_path(path)
+            && let Some(lang) = catch_provider_panic(&self.event_bus, "Syntax", || {
+                syntax.language_for_path(path)
+            })
+            .flatten()
         {
             return lang;
         }
@@ -221,17 +310,35 @@ impl EditorView {
     }
 
     pub fn refresh_diagnostics(&mut self) {
-        if let Some(lsp) = &self.lsp {
-            self.cached_diagnostics = lsp.diagnostics(self.buffer.id());
+        if self.buffer.file_tier() != LargeFileTier::Full {
+            self.cached_diagnostics.clear();
+            return;
+        }
+        if let Some(lsp) = self.lsp.clone() {
+            let buffer_id = self.buffer.id();
+            if let Some(diags) =
+                catch_provider_panic(&self.event_bus, "LSP", || lsp.diagnostics(buffer_id))
+            {
+                self.cached_diagnostics = diags;
+            } else {
+                self.cached_diagnostics.clear();
+            }
         }
     }
 
     pub fn refresh_git_diffs(&mut self) {
-        if let Some(git) = &self.git
-            && let Some(path) = self.buffer.path()
-            && let Ok(diffs) = git.gutter_diffs(path, &self.buffer.snapshot().text())
+        if self.buffer.file_tier() != LargeFileTier::Full {
+            self.cached_gutter_diffs.clear();
+            return;
+        }
+        if let Some(git) = self.git.clone()
+            && let Some(path) = self.buffer.path().cloned()
         {
-            self.cached_gutter_diffs = diffs;
+            let text = self.buffer.text_snapshot().text();
+            match catch_provider_panic(&self.event_bus, "Git", || git.gutter_diffs(&path, &text)) {
+                Some(Ok(diffs)) => self.cached_gutter_diffs = diffs,
+                Some(Err(_)) | None => self.cached_gutter_diffs.clear(),
+            }
         }
     }
 
@@ -244,20 +351,24 @@ impl EditorView {
     }
 
     pub fn highlight_spans(&mut self) -> &[HighlightSpan] {
+        if self.buffer.file_tier() != LargeFileTier::Full {
+            self.cached_highlights = None;
+            return &[];
+        }
         let rev = self.buffer.revision();
         let needs_refresh = self
             .cached_highlights
             .as_ref()
             .is_none_or(|(cached_rev, _)| *cached_rev != rev);
         if needs_refresh {
-            let mut spans = if let Some(syntax) = &self.syntax {
-                let snap = self.buffer.snapshot();
-                syntax.highlight_buffer(
-                    self.buffer.id(),
-                    rev,
-                    self.buffer.path().map(|p| p.as_path()),
-                    &snap.text(),
-                )
+            let mut spans = if let Some(syntax) = self.syntax.clone() {
+                let id = self.buffer.id();
+                let path = self.buffer.path().cloned();
+                let text = self.buffer.text_snapshot().text();
+                catch_provider_panic(&self.event_bus, "Syntax", || {
+                    syntax.highlight_buffer(id, rev, path.as_deref(), &text)
+                })
+                .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -271,11 +382,10 @@ impl EditorView {
     }
 
     pub fn visible_lines_cached(&mut self, range: Range<usize>) -> Vec<String> {
-        let line_count = self.buffer.len_lines().max(1);
+        let line_count = self.buffer.total_lines_tiered().max(1);
         let clamped_start = range.start.min(line_count);
         let clamped_end = range.end.min(line_count);
-        let snap = self.buffer.snapshot();
-        let rev = snap.revision();
+        let rev = self.buffer.revision();
 
         let cache_hit = self.line_cache.as_ref().is_some_and(|c| {
             c.revision == rev && c.range.start <= clamped_start && c.range.end >= clamped_end
@@ -287,7 +397,7 @@ impl EditorView {
             let win_end = (clamped_end + overscan).min(line_count);
             let mut lines = Vec::with_capacity(win_end.saturating_sub(win_start));
             for ix in win_start..win_end {
-                lines.push(snap.line_without_ending(ix).unwrap_or_default());
+                lines.push(self.buffer.line_without_ending_tiered(ix).unwrap_or_default());
             }
             self.line_cache = Some(LineWindowCache {
                 revision: rev,
@@ -303,6 +413,11 @@ impl EditorView {
     }
 
     pub fn save_buffer(&mut self, cx: &mut Context<Self>) {
+        if self.buffer.is_read_only() {
+            self.status_message = READ_ONLY_STATUS_MSG.to_string();
+            cx.notify();
+            return;
+        }
         let Some(target_path) = self.buffer.path().cloned() else {
             self.status_message = "Buffer has no file path".to_string();
             cx.notify();
@@ -342,10 +457,15 @@ impl EditorView {
                         Ok(()) => {
                             view.buffer.mark_saved(Some(job_path.clone()), saved_rev);
                             view.status_message = format!("Saved {}", job_path.display());
-                            if let Some(lsp) = &view.lsp {
-                                lsp.notify_buffer_saved(buffer_id, job_path.clone());
+                            if view.buffer.file_tier() == LargeFileTier::Full {
+                                if let Some(lsp) = view.lsp.clone() {
+                                    let saved_path = job_path.clone();
+                                    let _ = catch_provider_panic(&view.event_bus, "LSP", || {
+                                        lsp.notify_buffer_saved(buffer_id, saved_path);
+                                    });
+                                }
+                                view.refresh_git_diffs();
                             }
-                            view.refresh_git_diffs();
                             view.event_bus.publish(CoreEvent::BufferSaved {
                                 id: buffer_id,
                                 path: job_path,
@@ -381,28 +501,45 @@ impl EditorView {
     }
 
     fn notify_edit_observers(&mut self, old_rev: Revision, new_rev: Revision, edits: &[seef_api::TextEdit]) {
-        if let Some(syntax) = &self.syntax {
-            let text = self.buffer.snapshot().text();
-            syntax.on_buffer_edited(
-                self.buffer.id(),
-                old_rev,
-                new_rev,
-                self.buffer.path().map(|p| p.as_path()),
-                edits,
-                &text,
-            );
+        if self.buffer.file_tier() != LargeFileTier::Full {
+            return;
         }
-        if let Some(lsp) = &self.lsp {
-            lsp.notify_buffer_changed(
-                self.buffer.id(),
-                new_rev,
-                self.buffer.snapshot().text(),
-            );
+        let text = self.buffer.text_snapshot().text();
+        if let Some(syntax) = self.syntax.clone() {
+            let id = self.buffer.id();
+            let path = self.buffer.path().cloned();
+            let _ = catch_provider_panic(&self.event_bus, "Syntax", || {
+                syntax.on_buffer_edited(id, old_rev, new_rev, path.as_deref(), edits, &text);
+            });
+        }
+        if let Some(lsp) = self.lsp.clone() {
+            let id = self.buffer.id();
+            let lsp_text = text;
+            let _ = catch_provider_panic(&self.event_bus, "LSP", || {
+                lsp.notify_buffer_changed(id, new_rev, lsp_text);
+            });
         }
         self.refresh_git_diffs();
     }
 
     pub fn handle_action(&mut self, action: EditorAction, cx: &mut Context<Self>) {
+        if self.buffer.is_read_only()
+            && matches!(
+                action,
+                EditorAction::InsertText(_)
+                    | EditorAction::InsertNewline
+                    | EditorAction::InsertTab
+                    | EditorAction::Backspace
+                    | EditorAction::DeleteForward
+                    | EditorAction::Undo
+                    | EditorAction::Redo
+                    | EditorAction::Save
+            )
+        {
+            self.status_message = READ_ONLY_STATUS_MSG.to_string();
+            cx.notify();
+            return;
+        }
         let buffer_id = self.buffer.id();
         let old_rev = self.buffer.revision();
         match action {
@@ -613,7 +750,10 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let line_count = self.buffer.len_lines().max(1);
+        let line_count = self.buffer.total_lines_tiered().max(1);
+        let is_full_tier = self.buffer.file_tier() == LargeFileTier::Full;
+        let show_minimap = self.config.editor.show_minimap && is_full_tier;
+        let max_line_chars = self.config.editor.max_line_highlight_chars;
         let cursor_pos = self.buffer.primary_position();
         let bg = to_gpui_rgba(self.theme.colors.background);
         let fg = to_gpui_rgba(self.theme.colors.foreground);
@@ -626,6 +766,11 @@ impl Render for EditorView {
         let border_color = to_gpui_rgba(self.theme.colors.border);
         let keyword_color = to_gpui_rgba(self.theme.token_color("keyword"));
         let accent_color = to_gpui_rgba(self.theme.colors.accent);
+        let deleted_color = to_gpui_rgba(seef_api::ColorToken::rgb(0xF3, 0x8B, 0xA8));
+        let deleted_bg = gpui::Rgba {
+            a: 0.14,
+            ..deleted_color
+        };
 
         let _ = self.highlight_spans();
 
@@ -671,165 +816,313 @@ impl Render for EditorView {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            .font_family(font_family)
-            .child(
-                div().flex_1().size_full().overflow_hidden().child(
-                    uniform_list(
-                        "editor-lines",
-                        line_count,
-                        cx.processor(move |this, range: Range<usize>, _window, cx| {
-                            let visible_lines = this.visible_lines_cached(range.clone());
-                            let primary = this.buffer.primary_position();
-                            let rope = this.buffer.rope().clone();
-                            let spans = this
-                                .cached_highlights
-                                .as_ref()
-                                .map(|(_, s)| s.as_slice())
-                                .unwrap_or(&[]);
+            .font_family(font_family);
 
-                            range
-                                .zip(visible_lines)
-                                .map(|(line_ix, line_text)| {
-                                    let is_active = line_ix == primary.line;
-                                    let line_byte_start = if line_ix < rope.len_lines() {
-                                        rope.line_to_byte(line_ix)
-                                    } else {
-                                        rope.len_bytes()
-                                    };
-                                    let line_runs = build_line_highlights(
-                                        &line_text,
-                                        line_byte_start,
-                                        spans,
-                                        &this.theme,
+        if let Some(banner_text) = self.large_file_banner() {
+            let banner_bg = gpui::Rgba {
+                a: 0.16,
+                ..accent_color
+            };
+            root = root.child(
+                div()
+                    .id("large-file-banner")
+                    .h(px(26.0))
+                    .w_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .bg(banner_bg)
+                    .text_color(accent_color)
+                    .text_xs()
+                    .child(banner_text),
+            );
+        }
+
+        if self.inline_diff_base.is_some() {
+            let added = self
+                .cached_gutter_diffs
+                .iter()
+                .filter(|d| d.kind == GutterDiffKind::Added)
+                .count();
+            let modified = self
+                .cached_gutter_diffs
+                .iter()
+                .filter(|d| d.kind == GutterDiffKind::Modified)
+                .count();
+            let deleted = self
+                .cached_gutter_diffs
+                .iter()
+                .filter(|d| d.kind == GutterDiffKind::Deleted)
+                .count();
+            root = root.child(
+                div()
+                    .id("inline-diff-header")
+                    .h(px(24.0))
+                    .w_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .bg(gutter_bg)
+                    .text_color(gutter_fg)
+                    .text_xs()
+                    .child(format!(
+                        "Inline Diff (vs HEAD): +{added} ~{modified} -{deleted}"
+                    )),
+            );
+        }
+
+        let editor_list = div().flex_1().h_full().overflow_hidden().child(
+            uniform_list(
+                "editor-lines",
+                line_count,
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let visible_lines = this.visible_lines_cached(range.clone());
+                    let primary = this.buffer.primary_position();
+                    let rope = if is_full_tier {
+                        Some(this.buffer.rope().clone())
+                    } else {
+                        None
+                    };
+                    let spans = this
+                        .cached_highlights
+                        .as_ref()
+                        .map(|(_, s)| s.as_slice())
+                        .unwrap_or(&[]);
+
+                    range
+                        .zip(visible_lines)
+                        .map(|(line_ix, raw_line_text)| {
+                            let is_active = line_ix == primary.line;
+                            let (display_text, omitted) =
+                                Self::truncated_line_display(&raw_line_text, max_line_chars);
+                            let line_runs = if let Some(ref rope) = rope
+                                && !spans.is_empty()
+                                && line_ix < rope.len_lines()
+                            {
+                                let line_byte_start = rope.line_to_byte(line_ix);
+                                build_line_highlights(
+                                    &display_text,
+                                    line_byte_start,
+                                    spans,
+                                    &this.theme,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let diff_kind = this
+                                .cached_gutter_diffs
+                                .iter()
+                                .find(|d| d.line == line_ix)
+                                .map(|d| d.kind);
+                            let diff_marker = this.inline_diff_marker_for_line(line_ix);
+                            let has_diag = this.cached_diagnostics.iter().any(|d| {
+                                d.range.start.line <= line_ix && line_ix <= d.range.end.line
+                            });
+                            let clicked_col = raw_line_text.chars().count();
+
+                            let mut row = div()
+                                .id(("editor-line", line_ix))
+                                .h(px(LINE_HEIGHT_PX))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .text_sm()
+                                .on_click(cx.listener(move |view, _event, window, cx| {
+                                    window.focus(&view.focus_handle);
+                                    view.set_cursor_position(
+                                        Position {
+                                            line: line_ix,
+                                            col: clicked_col,
+                                        },
+                                        cx,
                                     );
-                                    let diff_kind = this
-                                        .cached_gutter_diffs
-                                        .iter()
-                                        .find(|d| d.line == line_ix)
-                                        .map(|d| d.kind);
-                                    let has_diag = this.cached_diagnostics.iter().any(|d| {
-                                        d.range.start.line <= line_ix && line_ix <= d.range.end.line
-                                    });
-                                    let clicked_col = line_text.chars().count();
+                                }));
 
-                                    let mut row = div()
-                                        .id(("editor-line", line_ix))
-                                        .h(px(LINE_HEIGHT_PX))
-                                        .w_full()
+                            if is_active {
+                                row = row.bg(active_line_bg);
+                            }
+
+                            if show_line_numbers {
+                                let diff_bar_color = match diff_kind {
+                                    Some(GutterDiffKind::Added) => {
+                                        to_gpui_rgba(seef_api::ColorToken::rgb(0xA6, 0xE3, 0xA1))
+                                    }
+                                    Some(GutterDiffKind::Modified) => accent_color,
+                                    Some(GutterDiffKind::Deleted) => deleted_color,
+                                    None => gutter_bg,
+                                };
+                                row = row.child(
+                                    div()
+                                        .w(px(60.0))
+                                        .h_full()
+                                        .px_2()
                                         .flex()
                                         .items_center()
-                                        .text_sm()
-                                        .on_click(cx.listener(
-                                            move |view, _event, window, cx| {
-                                                window.focus(&view.focus_handle);
-                                                view.set_cursor_position(
-                                                    Position {
-                                                        line: line_ix,
-                                                        col: clicked_col,
-                                                    },
-                                                    cx,
-                                                );
-                                            },
-                                        ));
+                                        .justify_between()
+                                        .bg(gutter_bg)
+                                        .text_color(if has_diag {
+                                            keyword_color
+                                        } else {
+                                            gutter_fg
+                                        })
+                                        .child(div().w(px(3.0)).h_full().bg(diff_bar_color))
+                                        .child(format!("{:>4}", line_ix + 1)),
+                                );
+                            }
 
-                                    if is_active {
-                                        row = row.bg(active_line_bg);
-                                    }
+                            let mut line_div = div()
+                                .flex_1()
+                                .h_full()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .text_color(fg);
 
-                                    if show_line_numbers {
-                                        let diff_bar_color = match diff_kind {
-                                            Some(GutterDiffKind::Added) => to_gpui_rgba(
-                                                seef_api::ColorToken::rgb(0xA6, 0xE3, 0xA1),
-                                            ),
-                                            Some(GutterDiffKind::Modified) => accent_color,
-                                            Some(GutterDiffKind::Deleted) => to_gpui_rgba(
-                                                seef_api::ColorToken::rgb(0xF3, 0x8B, 0xA8),
-                                            ),
-                                            None => gutter_bg,
-                                        };
-                                        row = row.child(
-                                            div()
-                                                .w(px(60.0))
-                                                .h_full()
-                                                .px_2()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .bg(gutter_bg)
-                                                .text_color(if has_diag {
-                                                    keyword_color
-                                                } else {
-                                                    gutter_fg
-                                                })
-                                                .child(
-                                                    div().w(px(3.0)).h_full().bg(diff_bar_color),
-                                                )
-                                                .child(format!("{:>4}", line_ix + 1)),
-                                        );
-                                    }
-
-                                    let content_el = if is_active {
-                                        let split_byte = line_text
-                                            .char_indices()
-                                            .nth(primary.col)
-                                            .map(|(b, _)| b)
-                                            .unwrap_or(line_text.len());
-                                        let (before, after) = line_text.split_at(split_byte);
-                                        let before_runs =
-                                            slice_highlights(&line_runs, 0, split_byte);
-                                        let after_runs = slice_highlights(
-                                            &line_runs,
-                                            split_byte,
-                                            line_text.len(),
-                                        );
-                                        let mut line_div = div()
-                                            .flex_1()
-                                            .h_full()
-                                            .px_2()
-                                            .flex()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .text_color(fg);
-                                        if !before.is_empty() {
-                                            line_div = line_div.child(
-                                                StyledText::new(before.to_string())
-                                                    .with_highlights(before_runs),
-                                            );
-                                        }
+                            if is_active {
+                                let display_chars = display_text.chars().count();
+                                if primary.col <= display_chars {
+                                    let split_byte = display_text
+                                        .char_indices()
+                                        .nth(primary.col)
+                                        .map(|(b, _)| b)
+                                        .unwrap_or(display_text.len());
+                                    let (before, after) = display_text.split_at(split_byte);
+                                    let before_runs =
+                                        slice_highlights(&line_runs, 0, split_byte);
+                                    let after_runs = slice_highlights(
+                                        &line_runs,
+                                        split_byte,
+                                        display_text.len(),
+                                    );
+                                    if !before.is_empty() {
                                         line_div = line_div.child(
-                                            div().w(px(2.0)).h(px(16.0)).bg(cursor_color),
+                                            StyledText::new(before.to_string())
+                                                .with_highlights(before_runs),
                                         );
-                                        if !after.is_empty() {
-                                            line_div = line_div.child(
-                                                StyledText::new(after.to_string())
-                                                    .with_highlights(after_runs),
-                                            );
-                                        }
-                                        line_div
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .h_full()
-                                            .px_2()
-                                            .flex()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .text_color(fg)
-                                            .child(
-                                                StyledText::new(line_text)
-                                                    .with_highlights(line_runs),
-                                            )
-                                    };
+                                    }
+                                    line_div = line_div.child(
+                                        div().w(px(2.0)).h(px(16.0)).bg(cursor_color),
+                                    );
+                                    if !after.is_empty() {
+                                        line_div = line_div.child(
+                                            StyledText::new(after.to_string())
+                                                .with_highlights(after_runs),
+                                        );
+                                    }
+                                } else {
+                                    if !display_text.is_empty() {
+                                        line_div = line_div.child(
+                                            StyledText::new(display_text)
+                                                .with_highlights(line_runs),
+                                        );
+                                    }
+                                    line_div = line_div.child(
+                                        div().w(px(2.0)).h(px(16.0)).bg(cursor_color),
+                                    );
+                                }
+                            } else {
+                                line_div = line_div.child(
+                                    StyledText::new(display_text).with_highlights(line_runs),
+                                );
+                            }
 
-                                    row.child(content_el)
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .size_full()
-                    .track_scroll(self.scroll_handle.clone()),
-                ),
-            );
+                            if omitted > 0 {
+                                line_div = line_div.child(
+                                    div()
+                                        .ml_2()
+                                        .text_xs()
+                                        .text_color(gutter_fg)
+                                        .child(format!("[+{omitted} chars truncated]")),
+                                );
+                            }
+
+                            if let Some(marker) = diff_marker {
+                                line_div = line_div.child(
+                                    div()
+                                        .ml_3()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(deleted_bg)
+                                        .text_color(deleted_color)
+                                        .text_xs()
+                                        .child(marker),
+                                );
+                            }
+
+                            row.child(line_div)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .track_scroll(self.scroll_handle.clone()),
+        );
+
+        let mut editor_body = div().flex_1().size_full().overflow_hidden().flex().child(editor_list);
+        if show_minimap {
+            let (visible_start, visible_count) = {
+                let scroll_state = self.scroll_handle.0.borrow();
+                let scroll_top = -f32::from(scroll_state.base_handle.offset().y);
+                let viewport_h = f32::from(scroll_state.base_handle.bounds().size.height);
+                let item_h = scroll_state
+                    .last_item_size
+                    .map(|s| f32::from(s.item.height))
+                    .filter(|&h| h > 0.0)
+                    .unwrap_or(LINE_HEIGHT_PX);
+                let start = ((scroll_top.max(0.0) / item_h).floor() as usize)
+                    .min(line_count.saturating_sub(1));
+                let count = if viewport_h > 0.0 {
+                    ((viewport_h / item_h).ceil() as usize).max(1)
+                } else {
+                    30
+                };
+                (start, count)
+            };
+            let sample_cap = visible_count.clamp(60, 160);
+            let minimap_lines = if line_count <= sample_cap {
+                (0..line_count)
+                    .map(|ix| self.buffer.line_without_ending_tiered(ix).unwrap_or_default())
+                    .collect()
+            } else {
+                (0..sample_cap)
+                    .map(|sample_ix| {
+                        let line_ix = (sample_ix * (line_count - 1)) / (sample_cap - 1);
+                        self.buffer
+                            .line_without_ending_tiered(line_ix)
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            };
+            let entity = cx.entity().clone();
+            editor_body = editor_body.child(minimap::render_minimap(
+                minimap_lines,
+                line_count,
+                visible_start,
+                visible_count,
+                &self.theme,
+                move |target_line, window, cx| {
+                    entity.update(cx, |view, cx| {
+                        window.focus(&view.focus_handle);
+                        let clamped =
+                            target_line.min(view.buffer.total_lines_tiered().saturating_sub(1));
+                        view.scroll_handle
+                            .scroll_to_item(clamped, ScrollStrategy::Center);
+                        view.buffer.set_cursor(Position {
+                            line: clamped,
+                            col: 0,
+                        });
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        root = root.child(editor_body);
 
         if self.show_status_bar {
             root = root.child(

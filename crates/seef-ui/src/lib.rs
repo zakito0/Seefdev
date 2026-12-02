@@ -1,6 +1,7 @@
 pub mod editor_view;
 pub mod icons;
 pub mod input;
+pub mod minimap;
 pub mod tabs;
 pub mod theme;
 pub mod workspace_view;
@@ -969,5 +970,364 @@ mod tests {
             let decoded: seef_api::PaneLayoutSnapshot = serde_json::from_str(&json).unwrap();
             assert_eq!(snap, decoded);
         });
+    }
+
+    #[gpui::test]
+    fn editor_caps_minified_line_shaping_and_shows_large_file_banner(cx: &mut TestAppContext) {
+        let long_line = "a".repeat(25_000);
+        let (display, omitted) = EditorView::truncated_line_display(&long_line, 10_000);
+        assert_eq!(display.chars().count(), 10_000);
+        assert_eq!(omitted, 15_000);
+
+        // Multi-byte UTF-8 truncation must never split scalar boundaries.
+        let utf8_line = "🦀🚀✨🔥".repeat(5);
+        let (utf8_display, utf8_omitted) = EditorView::truncated_line_display(&utf8_line, 5);
+        assert_eq!(utf8_display, "🦀🚀✨🔥🦀");
+        assert_eq!(utf8_omitted, 15);
+
+        let dir = std::env::temp_dir().join(format!("seef_ui_big_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("huge.log");
+        std::fs::write(&file, "line 0\nline 1\n".repeat(100)).unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let buf =
+            TextBuffer::open_file_with_thresholds(BufferId(700), &file, LineEnding::Lf, 100, 500)
+                .unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(buf, config, theme, bus, commands, window, cx)
+        });
+
+        view.update(visual_cx, |ed, cx| {
+            assert_eq!(ed.file_tier(), seef_api::LargeFileTier::ReadOnlyStreaming);
+            assert_eq!(
+                ed.large_file_banner(),
+                Some("Read-only streaming mode (>50 MB): edits disabled to protect memory")
+            );
+            // Tiered visible lines must read real lines from StreamingFileView, not empty Rope.
+            assert_eq!(
+                ed.visible_lines_cached(0..2),
+                vec!["line 0".to_string(), "line 1".to_string()]
+            );
+
+            for action in [
+                EditorAction::InsertText("blocked".into()),
+                EditorAction::InsertNewline,
+                EditorAction::InsertTab,
+                EditorAction::Backspace,
+                EditorAction::DeleteForward,
+                EditorAction::Undo,
+                EditorAction::Redo,
+                EditorAction::Save,
+            ] {
+                ed.handle_action(action, cx);
+                assert!(ed.status_message().contains("Read-only"));
+            }
+            assert!(!ed.buffer().is_dirty());
+        });
+        cx.run_until_parked();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn editor_large_editable_tier_inline_diff_and_provider_panic_isolation(
+        cx: &mut TestAppContext,
+    ) {
+        use seef_api::{
+            CompletionItem, Diagnostic, FoldRange, GitProvider, GitStatusSummary, GutterDiff,
+            GutterDiffKind, HighlightSpan, HoverInfo, Location, LspProvider, SyntaxProvider,
+            ToastLevel,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSyntax(Arc<AtomicUsize>);
+        impl SyntaxProvider for CountingSyntax {
+            fn language_for_path(&self, _path: &Path) -> Option<String> {
+                Some("Rust".into())
+            }
+            fn highlight_buffer(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<HighlightSpan> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+            fn folding_ranges(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<FoldRange> {
+                Vec::new()
+            }
+            fn on_buffer_edited(
+                &self,
+                _id: BufferId,
+                _old_rev: seef_api::Revision,
+                _new_rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _edits: &[seef_api::TextEdit],
+                _text: &str,
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn clear_buffer(&self, _id: BufferId) {}
+        }
+
+        struct PanickingLsp;
+        impl LspProvider for PanickingLsp {
+            fn diagnostics(&self, _id: BufferId) -> Vec<Diagnostic> {
+                panic!("lsp diagnostics panic");
+            }
+            fn all_diagnostics(&self) -> Vec<(BufferId, Vec<Diagnostic>)> {
+                Vec::new()
+            }
+            fn notify_buffer_opened(&self, _id: BufferId, _path: PathBuf, _text: String) {}
+            fn notify_buffer_changed(&self, _id: BufferId, _rev: seef_api::Revision, _text: String) {
+                panic!("lsp changed panic");
+            }
+            fn notify_buffer_saved(&self, _id: BufferId, _path: PathBuf) {
+                panic!("lsp saved panic");
+            }
+            fn notify_buffer_closed(&self, _id: BufferId) {}
+            fn hover(&self, _id: BufferId, _pos: Position) -> anyhow::Result<Option<HoverInfo>> {
+                Ok(None)
+            }
+            fn goto_definition(
+                &self,
+                _id: BufferId,
+                _pos: Position,
+            ) -> anyhow::Result<Vec<Location>> {
+                Ok(Vec::new())
+            }
+            fn completions(
+                &self,
+                _id: BufferId,
+                _pos: Position,
+            ) -> anyhow::Result<Vec<CompletionItem>> {
+                Ok(Vec::new())
+            }
+            fn active_servers(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        struct StubGit(Vec<GutterDiff>);
+        impl GitProvider for StubGit {
+            fn status_summary(&self) -> anyhow::Result<GitStatusSummary> {
+                Ok(GitStatusSummary::default())
+            }
+            fn gutter_diffs(&self, _path: &Path, _text: &str) -> anyhow::Result<Vec<GutterDiff>> {
+                Ok(self.0.clone())
+            }
+            fn stage_path(&self, _path: &Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn unstage_path(&self, _path: &Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("seef_ui_tiers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let med_file = dir.join("medium.rs");
+        std::fs::write(&med_file, "fn main() {}\n".repeat(20)).unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let syntax_calls = Arc::new(AtomicUsize::new(0));
+        let syntax: Arc<dyn SyntaxProvider> = Arc::new(CountingSyntax(Arc::clone(&syntax_calls)));
+        let lsp: Arc<dyn LspProvider> = Arc::new(PanickingLsp);
+        let git: Arc<dyn GitProvider> = Arc::new(StubGit(vec![GutterDiff {
+            line: 0,
+            kind: GutterDiffKind::Modified,
+        }]));
+
+        // LargeEditable (>= 100 bytes, < 5000 bytes) skips Tree-sitter/LSP/Git and shows banner.
+        let med_buf =
+            TextBuffer::open_file_with_thresholds(BufferId(701), &med_file, LineEnding::Lf, 100, 5000)
+                .unwrap();
+        let (med_view, med_vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_providers(
+                med_buf,
+                config.clone(),
+                theme.clone(),
+                Arc::clone(&bus),
+                Arc::clone(&commands),
+                Some(Arc::clone(&syntax)),
+                Some(Arc::clone(&lsp)),
+                Some(Arc::clone(&git)),
+                window,
+                cx,
+            )
+        });
+
+        med_view.update(med_vcx, |ed, cx| {
+            assert_eq!(ed.file_tier(), seef_api::LargeFileTier::LargeEditable);
+            assert_eq!(
+                ed.large_file_banner(),
+                Some("Large file (>5 MB): Tree-sitter, LSP, Git gutter, and Minimap disabled for responsiveness")
+            );
+            assert!(ed.highlight_spans().is_empty());
+            assert_eq!(syntax_calls.load(Ordering::SeqCst), 0);
+            ed.handle_action(EditorAction::InsertText("// edit\n".into()), cx);
+            assert_eq!(syntax_calls.load(Ordering::SeqCst), 0);
+            assert!(ed.gutter_diffs().is_empty());
+        });
+
+        // Full tier with panicking LSP publishes NotificationToast(Warning) without crashing,
+        // and inline diff toggles on/off cleanly.
+        let small_file = dir.join("small.rs");
+        std::fs::write(&small_file, "let x = 2;\n").unwrap();
+        let rx = bus.subscribe();
+        let small_buf =
+            TextBuffer::open_file_with_thresholds(BufferId(702), &small_file, LineEnding::Lf, 1000, 5000)
+                .unwrap();
+        let (small_view, small_vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_providers(
+                small_buf,
+                config,
+                theme,
+                Arc::clone(&bus),
+                commands,
+                Some(syntax),
+                Some(lsp),
+                Some(git),
+                window,
+                cx,
+            )
+        });
+
+        let mut saw_warning_toast = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::NotificationToast { level, .. } = ev
+                && level == ToastLevel::Warning
+            {
+                saw_warning_toast = true;
+            }
+        }
+        assert!(saw_warning_toast, "panicking LSP must publish Warning toast");
+
+        small_view.update(small_vcx, |ed, cx| {
+            assert_eq!(ed.file_tier(), seef_api::LargeFileTier::Full);
+            assert_eq!(ed.large_file_banner(), None);
+            assert!(!ed.is_inline_diff_enabled());
+            ed.set_inline_diff_base(Some("let x = 1;\n".into()), cx);
+            assert!(ed.is_inline_diff_enabled());
+            assert_eq!(
+                ed.inline_diff_marker_for_line(0),
+                Some("- let x = 1;".to_string())
+            );
+            ed.set_inline_diff_base(None, cx);
+            assert!(!ed.is_inline_diff_enabled());
+            assert_eq!(ed.inline_diff_marker_for_line(0), None);
+
+            // Exercise rendering with minimap + inline diff + truncated minified line with cursor past cap.
+            ed.handle_action(
+                EditorAction::InsertText("m".repeat(12_000)),
+                cx,
+            );
+            ed.set_inline_diff_base(Some("let x = 1;\n".into()), cx);
+        });
+        cx.run_until_parked();
+
+        // Also verify SyntaxProvider and GitProvider panics are isolated with Warning toasts.
+        struct PanickingSyntax;
+        impl SyntaxProvider for PanickingSyntax {
+            fn language_for_path(&self, _path: &Path) -> Option<String> {
+                panic!("syntax language panic");
+            }
+            fn highlight_buffer(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<HighlightSpan> {
+                panic!("syntax highlight panic");
+            }
+            fn folding_ranges(
+                &self,
+                _id: BufferId,
+                _rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _text: &str,
+            ) -> Vec<FoldRange> {
+                Vec::new()
+            }
+            fn on_buffer_edited(
+                &self,
+                _id: BufferId,
+                _old_rev: seef_api::Revision,
+                _new_rev: seef_api::Revision,
+                _path: Option<&Path>,
+                _edits: &[seef_api::TextEdit],
+                _text: &str,
+            ) {
+                panic!("syntax edit panic");
+            }
+            fn clear_buffer(&self, _id: BufferId) {}
+        }
+
+        struct PanickingGit;
+        impl GitProvider for PanickingGit {
+            fn status_summary(&self) -> anyhow::Result<GitStatusSummary> {
+                Ok(GitStatusSummary::default())
+            }
+            fn gutter_diffs(&self, _path: &Path, _text: &str) -> anyhow::Result<Vec<GutterDiff>> {
+                panic!("git gutter panic");
+            }
+            fn stage_path(&self, _path: &Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn unstage_path(&self, _path: &Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (bus2, commands2, config2, theme2) = test_harness();
+        let rx2 = bus2.subscribe();
+        let panic_buf =
+            TextBuffer::open_file_with_thresholds(BufferId(703), &small_file, LineEnding::Lf, 1000, 5000)
+                .unwrap();
+        let (panic_view, panic_vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_providers(
+                panic_buf,
+                config2,
+                theme2,
+                Arc::clone(&bus2),
+                commands2,
+                Some(Arc::new(PanickingSyntax)),
+                None,
+                Some(Arc::new(PanickingGit)),
+                window,
+                cx,
+            )
+        });
+        panic_view.update(panic_vcx, |ed, cx| {
+            assert_eq!(ed.language_label(), "Plain Text");
+            assert!(ed.highlight_spans().is_empty());
+            ed.handle_action(EditorAction::InsertText("x".into()), cx);
+        });
+        let mut toast_count = 0usize;
+        while let Ok(ev) = rx2.try_recv() {
+            if let CoreEvent::NotificationToast { level, .. } = ev
+                && level == ToastLevel::Warning
+            {
+                toast_count += 1;
+            }
+        }
+        assert!(
+            toast_count >= 3,
+            "expected Warning toasts for panicking Git & Syntax providers, got {toast_count}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
