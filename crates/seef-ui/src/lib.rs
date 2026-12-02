@@ -1,4 +1,5 @@
 pub mod editor_view;
+pub mod icons;
 pub mod input;
 pub mod theme;
 pub mod workspace_view;
@@ -91,7 +92,9 @@ pub fn launch_gui(launch: UiLaunchConfig) -> anyhow::Result<()> {
 
     tracing::info!(window_title = %title, "launching native gpui window");
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(icons::SeefAssetSource)
+        .run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let result = cx.open_window(
             WindowOptions {
@@ -729,5 +732,19 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_embedded_svg_asset_source_loads_all_icons() {
+        use gpui::AssetSource;
+        let source = crate::icons::SeefAssetSource;
+        assert_eq!(crate::icons::IconName::all().len(), 27);
+        for &icon in crate::icons::IconName::all() {
+            let bytes = source.load(icon.path()).unwrap().expect("embedded icon bytes");
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("<svg"), "invalid SVG for {:?}", icon);
+        }
+        let listed = source.list("icons").unwrap();
+        assert_eq!(listed.len(), 27);
     }
 }
