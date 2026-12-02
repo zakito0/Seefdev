@@ -1495,6 +1495,167 @@ mod tests {
     }
 
     #[test]
+    fn explorer_prefix_stripping_and_flat_package_root_isolation() {
+        let base = std::env::temp_dir().join(format!("seef_ui_exp_reg_{}", std::process::id()));
+        let dir = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(dir.join("repo/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("root.txt"), "").unwrap();
+        std::fs::write(dir.join("repo/src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("nested/err.rs"), "").unwrap();
+
+        let ws = FsStubWorkspace { root: dir.clone() };
+        let mut state = crate::explorer::ExplorerState::new();
+        state.load_root(&ws);
+
+        // Regression 1: relative git status "repo/src/lib.rs" inside ".../repo" must NOT strip "repo/"
+        state.toggle_expand(&ws, Path::new("src"));
+        state.toggle_expand(&ws, Path::new("repo"));
+        state.toggle_expand(&ws, Path::new("repo/src"));
+        let tree_rows = state.compute_rows(
+            &ws,
+            &[seef_api::GitFileStatus {
+                relative_path: PathBuf::from("repo/src/lib.rs"),
+                staged: None,
+                worktree: Some(seef_api::GitFileStatusKind::Modified),
+            }],
+            &[],
+        );
+        let src_lib = tree_rows
+            .iter()
+            .find(|r| r.relative_path == Path::new("src/lib.rs"))
+            .expect("src/lib.rs row");
+        assert_eq!(
+            src_lib.git_badge, None,
+            "repo/src/lib.rs badge must not leak onto src/lib.rs"
+        );
+        let repo_src_lib = tree_rows
+            .iter()
+            .find(|r| r.relative_path == Path::new("repo/src/lib.rs"))
+            .expect("repo/src/lib.rs row");
+        assert_eq!(
+            repo_src_lib.git_badge,
+            Some(seef_api::GitFileStatusKind::Modified)
+        );
+
+        // Regression 2: FlatPackage "(root)" must not inherit errors from "nested/err.rs"
+        state.set_view_mode(crate::explorer::ExplorerViewMode::FlatPackage);
+        let flat_rows = state.compute_rows(
+            &ws,
+            &[],
+            &[(dir.join("nested/err.rs"), true, false)],
+        );
+        let root_group = flat_rows
+            .iter()
+            .find(|r| r.is_dir && r.display_label == "(root)")
+            .expect("(root) package group");
+        assert!(!root_group.has_error, "(root) must not inherit nested errors");
+        let nested_group = flat_rows
+            .iter()
+            .find(|r| r.is_dir && r.display_label == "nested")
+            .expect("nested package group");
+        assert!(nested_group.has_error, "nested group must report nested/err.rs error");
+
+        // Regression 1b: single-component absolute root (e.g. C:\repo or /repo) with relative "repo/src/lib.rs"
+        let single_root = dir.ancestors().last().unwrap().join("repo");
+        struct SingleComponentWs(PathBuf);
+        impl WorkspaceProvider for SingleComponentWs {
+            fn root(&self) -> &Path {
+                &self.0
+            }
+            fn list_entries(&self) -> anyhow::Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            fn fuzzy_find(&self, _: &str, _: usize) -> anyhow::Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            fn search_text(&self, _: &str, _: usize) -> anyhow::Result<Vec<SearchMatch>> {
+                Ok(Vec::new())
+            }
+            fn list_dir(
+                &self,
+                rel_dir: &Path,
+                _: bool,
+                _: bool,
+            ) -> anyhow::Result<Vec<FileEntry>> {
+                let s = rel_dir.to_string_lossy().replace('\\', "/");
+                let entries = match s.as_str() {
+                    "" => vec![
+                        FileEntry {
+                            path: self.0.join("repo"),
+                            relative_path: PathBuf::from("repo"),
+                            is_dir: true,
+                            depth: 0,
+                        },
+                        FileEntry {
+                            path: self.0.join("src"),
+                            relative_path: PathBuf::from("src"),
+                            is_dir: true,
+                            depth: 0,
+                        },
+                    ],
+                    "src" => vec![FileEntry {
+                        path: self.0.join("src/lib.rs"),
+                        relative_path: PathBuf::from("src/lib.rs"),
+                        is_dir: false,
+                        depth: 1,
+                    }],
+                    "repo" => vec![FileEntry {
+                        path: self.0.join("repo/src"),
+                        relative_path: PathBuf::from("repo/src"),
+                        is_dir: true,
+                        depth: 1,
+                    }],
+                    "repo/src" => vec![FileEntry {
+                        path: self.0.join("repo/src/lib.rs"),
+                        relative_path: PathBuf::from("repo/src/lib.rs"),
+                        is_dir: false,
+                        depth: 2,
+                    }],
+                    _ => Vec::new(),
+                };
+                Ok(entries)
+            }
+        }
+        let single_ws = SingleComponentWs(single_root);
+        let mut single_state = crate::explorer::ExplorerState::new();
+        single_state.load_root(&single_ws);
+        single_state.toggle_expand(&single_ws, Path::new("src"));
+        single_state.toggle_expand(&single_ws, Path::new("repo"));
+        single_state.toggle_expand(&single_ws, Path::new("repo/src"));
+        let single_rows = single_state.compute_rows(
+            &single_ws,
+            &[seef_api::GitFileStatus {
+                relative_path: PathBuf::from("repo/src/lib.rs"),
+                staged: None,
+                worktree: Some(seef_api::GitFileStatusKind::Modified),
+            }],
+            &[],
+        );
+        let s_src_lib = single_rows
+            .iter()
+            .find(|r| r.relative_path == Path::new("src/lib.rs"))
+            .expect("single_root src/lib.rs row");
+        assert_eq!(
+            s_src_lib.git_badge, None,
+            "relative repo/src/lib.rs must not strip single-component root repo/"
+        );
+        let s_repo_lib = single_rows
+            .iter()
+            .find(|r| r.relative_path == Path::new("repo/src/lib.rs"))
+            .expect("single_root repo/src/lib.rs row");
+        assert_eq!(
+            s_repo_lib.git_badge,
+            Some(seef_api::GitFileStatusKind::Modified)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn git_panel_refresh_stage_unstage_and_commit() {
         use std::sync::Mutex;
 

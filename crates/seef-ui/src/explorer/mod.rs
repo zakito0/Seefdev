@@ -385,7 +385,40 @@ impl ExplorerState {
             } else {
                 pkg_norm.clone()
             };
-            let (git_badge, has_error, has_warning) = meta.for_dir(&pkg_norm);
+
+            let mut pkg_git_badge: Option<GitFileStatusKind> = None;
+            let mut pkg_has_error = false;
+            let mut pkg_has_warning = false;
+            let mut file_rows = Vec::with_capacity(files.len());
+
+            for file in files {
+                let rel = clean_rel_path(&file.relative_path);
+                let norm = normalize_rel_str(&rel);
+                let (f_err, f_warn) = meta.for_file(&norm);
+                let f_badge = meta.git_for_file(&norm);
+
+                pkg_has_error |= f_err;
+                pkg_has_warning |= f_warn;
+                if let Some(kind) = f_badge {
+                    pkg_git_badge = Some(match pkg_git_badge {
+                        Some(prev) if git_badge_priority(prev) >= git_badge_priority(kind) => prev,
+                        _ => kind,
+                    });
+                }
+
+                file_rows.push(ExplorerRow {
+                    path: file.path,
+                    relative_path: rel.clone(),
+                    display_label: entry_file_name(&rel),
+                    is_dir: false,
+                    is_expanded: false,
+                    depth: 1,
+                    git_badge: f_badge,
+                    has_error: f_err,
+                    has_warning: f_warn,
+                });
+            }
+
             rows.push(ExplorerRow {
                 path: ws.root().join(&pkg_rel),
                 relative_path: pkg_rel,
@@ -393,27 +426,11 @@ impl ExplorerState {
                 is_dir: true,
                 is_expanded: true,
                 depth: 0,
-                git_badge,
-                has_error,
-                has_warning,
+                git_badge: pkg_git_badge,
+                has_error: pkg_has_error,
+                has_warning: pkg_has_warning,
             });
-
-            for file in files {
-                let rel = clean_rel_path(&file.relative_path);
-                let norm = normalize_rel_str(&rel);
-                let (f_err, f_warn) = meta.for_file(&norm);
-                rows.push(ExplorerRow {
-                    path: file.path,
-                    relative_path: rel.clone(),
-                    display_label: entry_file_name(&rel),
-                    is_dir: false,
-                    is_expanded: false,
-                    depth: 1,
-                    git_badge: meta.git_for_file(&norm),
-                    has_error: f_err,
-                    has_warning: f_warn,
-                });
-            }
+            rows.extend(file_rows);
         }
         rows
     }
@@ -466,7 +483,7 @@ impl PathMetadataIndex {
             .iter()
             .filter_map(|st| {
                 let kind = st.worktree.or(st.staged)?;
-                let rel = to_workspace_rel_norm(workspace_root, &st.relative_path);
+                let rel = normalize_rel_str(&st.relative_path);
                 Some((rel, kind))
             })
             .collect();
@@ -565,30 +582,67 @@ fn normalize_rel_str(path: &Path) -> String {
 }
 
 fn to_workspace_rel_norm(workspace_root: &Path, path: &Path) -> String {
+    if path.is_absolute() != workspace_root.is_absolute() {
+        return normalize_rel_str(path);
+    }
     if let Ok(rel) = path.strip_prefix(workspace_root) {
         return normalize_rel_str(rel);
     }
-    let root_parts: Vec<String> = workspace_root
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let path_parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if !root_parts.is_empty()
-        && path_parts.len() >= root_parts.len()
-        && path_parts[..root_parts.len()] == root_parts[..]
-    {
-        return path_parts[root_parts.len()..].join("/");
+    if !path.is_absolute() {
+        return normalize_rel_str(path);
     }
-    path_parts.join("/")
+
+    let root_tokens = abs_path_tokens(workspace_root);
+    let path_tokens = abs_path_tokens(path);
+    if !root_tokens.is_empty()
+        && path_tokens.len() >= root_tokens.len()
+        && path_tokens[..root_tokens.len()] == root_tokens[..]
+    {
+        return path_tokens[root_tokens.len()..]
+            .iter()
+            .filter_map(|t| match t {
+                AbsToken::Normal(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    normalize_rel_str(path)
+}
+
+#[derive(PartialEq, Eq)]
+enum AbsToken {
+    Prefix(String),
+    RootDir,
+    Normal(String),
+}
+
+fn abs_path_tokens(path: &Path) -> Vec<AbsToken> {
+    use std::path::Prefix;
+
+    path.components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => {
+                let norm = match p.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        format!("disk:{}", (d as char).to_ascii_uppercase())
+                    }
+                    Prefix::VerbatimUNC(srv, share) | Prefix::UNC(srv, share) => format!(
+                        "unc:{}/{}",
+                        srv.to_string_lossy(),
+                        share.to_string_lossy()
+                    ),
+                    Prefix::Verbatim(rest) => format!("verbatim:{}", rest.to_string_lossy()),
+                    Prefix::DeviceNS(dev) => format!("dev:{}", dev.to_string_lossy()),
+                };
+                Some(AbsToken::Prefix(norm))
+            }
+            Component::RootDir => Some(AbsToken::RootDir),
+            Component::CurDir => None,
+            Component::ParentDir => Some(AbsToken::Normal("..".to_string())),
+            Component::Normal(s) => Some(AbsToken::Normal(s.to_string_lossy().into_owned())),
+        })
+        .collect()
 }
 
 fn entry_file_name(path: &Path) -> String {
