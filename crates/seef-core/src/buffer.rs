@@ -276,6 +276,10 @@ impl TextBuffer {
         self.history.current_node_id() != self.saved_node || self.active_tx.is_some()
     }
 
+    /// Returns a rope-backed snapshot of the in-memory buffer.
+    ///
+    /// Callers handling tiered files should prefer [`TextBuffer::text_snapshot`], as
+    /// `ReadOnlyStreaming` buffers do not load file contents into the rope.
     pub fn snapshot(&self) -> BufferSnapshot {
         BufferSnapshot::new(
             self.id,
@@ -284,6 +288,16 @@ impl TextBuffer {
             self.line_ending,
             self.rope.clone(),
         )
+    }
+
+    /// Returns a tier-aware [`TextSnapshot`] backed by [`StreamingFileView`] when in
+    /// `ReadOnlyStreaming` mode, or by a [`BufferSnapshot`] otherwise.
+    pub fn text_snapshot(&self) -> Arc<dyn TextSnapshot> {
+        if let Some(view) = &self.streaming_view {
+            Arc::clone(view) as Arc<dyn TextSnapshot>
+        } else {
+            Arc::new(self.snapshot()) as Arc<dyn TextSnapshot>
+        }
     }
 
     pub fn save_to_writer(&self, writer: impl std::io::Write) -> Result<(), CoreError> {
@@ -845,13 +859,7 @@ impl BufferReader for BufferStore {
 
     fn snapshot(&self, id: BufferId) -> Option<Arc<dyn TextSnapshot>> {
         let map = self.buffers.read().expect("buffer store poisoned");
-        map.get(&id).map(|buf| {
-            if let Some(view) = buf.streaming_view() {
-                Arc::clone(view) as Arc<dyn TextSnapshot>
-            } else {
-                Arc::new(buf.snapshot()) as Arc<dyn TextSnapshot>
-            }
-        })
+        map.get(&id).map(TextBuffer::text_snapshot)
     }
 
     fn apply_edits(&self, id: BufferId, edits: Vec<TextEdit>) -> anyhow::Result<Revision> {

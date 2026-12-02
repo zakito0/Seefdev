@@ -599,6 +599,9 @@ mod tests {
                 .unwrap()
                 .contains("line-15-🦀")
         );
+        let snap = buf.text_snapshot();
+        assert_eq!(snap.len_lines(), 41);
+        assert!(snap.line_str(15).unwrap().contains("line-15-🦀"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
