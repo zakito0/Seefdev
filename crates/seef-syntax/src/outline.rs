@@ -11,36 +11,78 @@ pub fn extract_document_symbols(
     tree: &Tree,
     source: &str,
 ) -> Vec<DocumentSymbol> {
-    let line_starts = compute_line_starts(source);
+    let mut converter = PositionConverter::new(source);
     let mut out = Vec::new();
-    collect_children(lang, tree.root_node(), source, &line_starts, false, &mut out);
+    collect_children(lang, tree.root_node(), source, &mut converter, false, &mut out);
     out
 }
 
-fn compute_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, b) in source.as_bytes().iter().enumerate() {
-        if *b == b'\n' {
-            starts.push(idx + 1);
+struct PositionConverter<'a> {
+    source: &'a str,
+    line_starts: Vec<usize>,
+    line_is_ascii: Vec<bool>,
+    cursor_line: usize,
+    cursor_byte: usize,
+    cursor_char: usize,
+}
+
+impl<'a> PositionConverter<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut line_starts = vec![0];
+        let mut line_is_ascii = Vec::new();
+        let mut ascii = true;
+
+        for (idx, &b) in source.as_bytes().iter().enumerate() {
+            if !b.is_ascii() {
+                ascii = false;
+            }
+            if b == b'\n' {
+                line_is_ascii.push(ascii);
+                ascii = true;
+                line_starts.push(idx + 1);
+            }
+        }
+        line_is_ascii.push(ascii);
+
+        Self {
+            source,
+            line_starts,
+            line_is_ascii,
+            cursor_line: 0,
+            cursor_byte: 0,
+            cursor_char: 0,
         }
     }
-    starts
-}
 
-fn point_to_position(point: Point, byte_offset: usize, line_starts: &[usize], source: &str) -> Position {
-    let line = point.row;
-    let line_start = line_starts.get(line).copied().unwrap_or(0);
-    let clamped_end = byte_offset.min(source.len()).max(line_start);
-    let col = source
-        .get(line_start..clamped_end)
-        .map_or(point.column, |slice| slice.chars().count());
-    Position { line, col }
-}
+    fn position_for(&mut self, point: Point, byte_offset: usize) -> Position {
+        let line = point.row;
+        let line_start = self.line_starts.get(line).copied().unwrap_or(0);
+        let clamped_end = byte_offset.min(self.source.len()).max(line_start);
 
-fn node_range(node: Node<'_>, line_starts: &[usize], source: &str) -> Range<Position> {
-    let start = point_to_position(node.start_position(), node.start_byte(), line_starts, source);
-    let end = point_to_position(node.end_position(), node.end_byte(), line_starts, source);
-    start..end
+        if self.line_is_ascii.get(line).copied().unwrap_or(false) {
+            return Position {
+                line,
+                col: clamped_end - line_start,
+            };
+        }
+
+        let (base_byte, base_char) = if line == self.cursor_line && clamped_end >= self.cursor_byte {
+            (self.cursor_byte, self.cursor_char)
+        } else {
+            (line_start, 0)
+        };
+
+        let col = self
+            .source
+            .get(base_byte..clamped_end)
+            .map_or(point.column, |slice| base_char + slice.chars().count());
+
+        self.cursor_line = line;
+        self.cursor_byte = clamped_end;
+        self.cursor_char = col;
+
+        Position { line, col }
+    }
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -167,7 +209,7 @@ fn collect_children(
     lang: LanguageId,
     parent: Node<'_>,
     source: &str,
-    line_starts: &[usize],
+    converter: &mut PositionConverter<'_>,
     in_method_scope: bool,
     out: &mut Vec<DocumentSymbol>,
 ) {
@@ -176,16 +218,19 @@ fn collect_children(
         if let Some((name, kind, child_method_scope)) =
             classify_symbol(lang, child, source, in_method_scope)
         {
+            let start = converter.position_for(child.start_position(), child.start_byte());
             let mut nested = Vec::new();
-            collect_children(lang, child, source, line_starts, child_method_scope, &mut nested);
+            collect_children(lang, child, source, converter, child_method_scope, &mut nested);
+            let end = converter.position_for(child.end_position(), child.end_byte());
+            let range: Range<Position> = start..end;
             out.push(DocumentSymbol {
                 name,
                 kind,
-                range: node_range(child, line_starts, source),
+                range,
                 children: nested,
             });
         } else {
-            collect_children(lang, child, source, line_starts, in_method_scope, out);
+            collect_children(lang, child, source, converter, in_method_scope, out);
         }
     }
 }

@@ -21,14 +21,14 @@ struct CachedSyntaxState {
     tree: Tree,
     highlights: Vec<HighlightSpan>,
     folds: Vec<FoldRange>,
-    symbols: Vec<DocumentSymbol>,
+    symbols: Option<Vec<DocumentSymbol>>,
     last_used: Instant,
 }
 
 struct ParsedOutput {
+    tree: Tree,
     highlights: Vec<HighlightSpan>,
     folds: Vec<FoldRange>,
-    symbols: Vec<DocumentSymbol>,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +84,15 @@ impl SyntaxEngine {
         self.buffers.read().expect("syntax lock poisoned").len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_cached_symbols(&self, id: BufferId) -> bool {
+        self.buffers
+            .read()
+            .expect("syntax lock poisoned")
+            .get(&id)
+            .is_some_and(|s| s.symbols.is_some())
+    }
+
     fn parse_and_cache(
         &self,
         id: BufferId,
@@ -107,9 +116,6 @@ impl SyntaxEngine {
         let folds = run_isolated("collect_folding_ranges", || {
             collect_folding_ranges(lang, &tree)
         });
-        let symbols = run_isolated("extract_document_symbols", || {
-            extract_document_symbols(lang, &tree, text)
-        });
 
         let mut guard = self.buffers.write().expect("syntax lock poisoned");
         guard.insert(
@@ -117,17 +123,17 @@ impl SyntaxEngine {
             CachedSyntaxState {
                 lang,
                 revision,
-                tree,
+                tree: tree.clone(),
                 highlights: highlights.clone(),
                 folds: folds.clone(),
-                symbols: symbols.clone(),
+                symbols: None,
                 last_used: Instant::now(),
             },
         );
         Some(ParsedOutput {
+            tree,
             highlights,
             folds,
-            symbols,
         })
     }
 
@@ -312,14 +318,45 @@ impl SyntaxProvider for SyntaxEngine {
         path: Option<&Path>,
         text: &str,
     ) -> Vec<DocumentSymbol> {
-        self.get_or_parse(
-            id,
-            revision,
-            path,
-            text,
-            |cached| cached.symbols.clone(),
-            |out| out.symbols,
-        )
+        let Some(lang) = path.and_then(LanguageId::from_path) else {
+            return Vec::new();
+        };
+
+        let cached_tree = {
+            let guard = self.buffers.read().expect("syntax lock poisoned");
+            if let Some(cached) = guard.get(&id)
+                && cached.revision == revision
+                && cached.lang == lang
+            {
+                if let Some(symbols) = &cached.symbols {
+                    return symbols.clone();
+                }
+                Some(cached.tree.clone())
+            } else {
+                None
+            }
+        };
+
+        let Some(tree) = cached_tree.or_else(|| {
+            self.parse_and_cache(id, revision, lang, text, None)
+                .map(|out| out.tree)
+        }) else {
+            return Vec::new();
+        };
+
+        let symbols = run_isolated("extract_document_symbols", || {
+            extract_document_symbols(lang, &tree, text)
+        });
+
+        let mut guard = self.buffers.write().expect("syntax lock poisoned");
+        if let Some(state) = guard.get_mut(&id)
+            && state.revision == revision
+            && state.lang == lang
+        {
+            state.symbols = Some(symbols.clone());
+        }
+
+        symbols
     }
 
     fn on_buffer_edited(

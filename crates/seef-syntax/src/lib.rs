@@ -296,4 +296,39 @@ mod tests {
         });
         assert!(isolated.is_empty());
     }
+
+    #[test]
+    fn dense_single_line_outline_is_lazy_and_linear() {
+        let engine = SyntaxEngine::new();
+        let mut dense = String::from("/* é */ ");
+        for i in 0..5_000 {
+            if i > 0 {
+                dense.push(' ');
+            }
+            dense.push_str(&format!("function f{i}(){{}}"));
+        }
+
+        let buf_id = BufferId(307);
+        let path = Path::new("dense.ts");
+        let spans = engine.highlight_buffer(buf_id, Revision(0), Some(path), &dense);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.range.end <= MAX_LINE_HIGHLIGHT_CHARS));
+        assert!(
+            !engine.has_cached_symbols(buf_id),
+            "highlight_buffer must not eagerly compute document_symbols"
+        );
+
+        let syms = engine.document_symbols(buf_id, Revision(0), Some(path), &dense);
+        assert!(engine.has_cached_symbols(buf_id));
+        assert_eq!(syms.len(), 5_000);
+        assert_eq!(syms[0].name, "f0");
+        assert_eq!(syms[0].range.start, seef_api::Position { line: 0, col: 8 });
+        assert_eq!(syms[0].range.end, seef_api::Position { line: 0, col: 23 });
+        let last = &syms[4_999];
+        assert_eq!(last.name, "f4999");
+        let expected_end_col = dense.chars().count();
+        let expected_start_col = expected_end_col - "function f4999(){}".chars().count();
+        assert_eq!(last.range.start, seef_api::Position { line: 0, col: expected_start_col });
+        assert_eq!(last.range.end, seef_api::Position { line: 0, col: expected_end_col });
+    }
 }
