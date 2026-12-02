@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -226,7 +226,7 @@ pub struct WorkspaceView {
     _event_task: Task<()>,
     _dialog_task: Option<Task<()>>,
     _terminal_poll_task: Option<Task<()>>,
-    _auto_save_task: Option<Task<()>>,
+    _auto_save_tasks: HashMap<BufferId, Task<()>>,
 }
 
 impl WorkspaceView {
@@ -392,7 +392,7 @@ impl WorkspaceView {
             _event_task: event_task,
             _dialog_task: None,
             _terminal_poll_task: None,
-            _auto_save_task: None,
+            _auto_save_tasks: HashMap::new(),
         };
         view.refresh_git_state();
         view.refresh_outline(cx);
@@ -803,17 +803,28 @@ impl WorkspaceView {
         }
     }
 
+    fn prune_auto_save_tasks(&mut self, cx: &App) {
+        let open_ids: HashSet<BufferId> = self
+            .pane_tree
+            .all_editors()
+            .into_iter()
+            .map(|(_, _, ed)| ed.read(cx).buffer().id())
+            .collect();
+        self._auto_save_tasks.retain(|id, _| open_ids.contains(id));
+    }
+
     fn schedule_auto_save(&mut self, id: BufferId, cx: &mut Context<Self>) {
         let Some(delay_ms) = self.config.editor.auto_save_delay_ms else {
-            self._auto_save_task = None;
+            self._auto_save_tasks.clear();
             return;
         };
-        let clamped_ms = delay_ms.max(50);
-        self._auto_save_task = Some(cx.spawn(async move |this, cx| {
+        let clamped_ms = delay_ms.max(10);
+        let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(clamped_ms))
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view._auto_save_tasks.remove(&id);
                 for (_, _, editor) in view.pane_tree.all_editors() {
                     let should_save = {
                         let ed = editor.read(cx);
@@ -828,7 +839,8 @@ impl WorkspaceView {
                     }
                 }
             });
-        }));
+        });
+        self._auto_save_tasks.insert(id, task);
     }
 
     fn save_current_session(&self, cx: &App) {
@@ -1059,6 +1071,7 @@ impl WorkspaceView {
             return;
         }
         self.pending_close_prompt = None;
+        self.prune_auto_save_tasks(cx);
         self.refresh_outline(cx);
         self.rebuild_explorer_rows(cx);
         self.save_current_session(cx);
@@ -1066,7 +1079,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn resolve_pending_close_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn resolve_pending_close_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(prompt) = self.pending_close_prompt.clone() else {
             return;
         };
@@ -1104,7 +1121,7 @@ impl WorkspaceView {
 
         let bg = cx.background_executor().clone();
         let pane_id = prompt.pane_id;
-        let tab_index = prompt.tab_index;
+        let target_entity_id = editor.entity_id();
         let saved_rev = snapshot.revision();
         self.pending_close_prompt = None;
 
@@ -1118,7 +1135,20 @@ impl WorkspaceView {
                     editor.update(cx, |ed, cx| {
                         ed.complete_save_success(target_path.clone(), saved_rev, cx);
                     });
-                    view.close_tab_in_pane(pane_id, tab_index, true, window, cx);
+                    if let Some((current_pane_id, current_idx, _)) = view
+                        .pane_tree
+                        .all_editors()
+                        .into_iter()
+                        .find(|(p_id, _, ed)| *p_id == pane_id && ed.entity_id() == target_entity_id)
+                        .or_else(|| {
+                            view.pane_tree
+                                .all_editors()
+                                .into_iter()
+                                .find(|(_, _, ed)| ed.entity_id() == target_entity_id)
+                        })
+                    {
+                        view.close_tab_in_pane(current_pane_id, current_idx, false, window, cx);
+                    }
                 }
                 Err(err) => {
                     view.push_toast(ToastLevel::Error, format!("Save failed: {err}"), cx);
@@ -1167,6 +1197,7 @@ impl WorkspaceView {
         for ed in dirty_editors {
             self.pane_tree.open_in_pane(root_pane, ed, false);
         }
+        self.prune_auto_save_tasks(cx);
 
         if let Some(ws) = &self.workspace {
             self.explorer.load_root(ws.as_ref());
@@ -1836,6 +1867,7 @@ impl WorkspaceView {
         if let Some(pending) = prompt {
             self.pending_close_prompt = Some(pending);
         }
+        self.prune_auto_save_tasks(cx);
         self.refresh_outline(cx);
         self.rebuild_explorer_rows(cx);
         self.save_current_session(cx);

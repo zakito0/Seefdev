@@ -2233,4 +2233,127 @@ mod tests {
             assert!(!ws.zen_mode());
         });
     }
+
+    #[gpui::test]
+    fn workspace_multi_buffer_auto_save_does_not_cancel_earlier_buffer(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("seef_ui_multias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("first.rs");
+        let file_b = dir.join("second.rs");
+        std::fs::write(&file_a, "fn first() {}\n").unwrap();
+        std::fs::write(&file_b, "fn second() {}\n").unwrap();
+
+        let (bus, commands, mut config, theme) = test_harness();
+        config.editor.auto_save_delay_ms = Some(25);
+
+        let buf_a = TextBuffer::open_file_tiered(BufferId(900), &file_a, LineEnding::Lf).unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf_a, config, theme, bus, commands, None, None, None, None, None, window, cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws, window, cx| {
+            ws.open_file_tab(file_b.clone(), window, cx).unwrap();
+            let editors = ws.pane_tree().all_editors();
+            assert_eq!(editors.len(), 2);
+            let ed_a = editors[0].2.clone();
+            let ed_b = editors[1].2.clone();
+
+            ed_a.update(cx, |e, cx| {
+                e.handle_action(EditorAction::InsertText("// edit a\n".into()), cx);
+                assert!(e.buffer().is_dirty());
+            });
+            ed_b.update(cx, |e, cx| {
+                e.handle_action(EditorAction::InsertText("// edit b\n".into()), cx);
+                assert!(e.buffer().is_dirty());
+            });
+        });
+
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(35));
+        cx.run_until_parked();
+
+        view.read_with(cx, |ws, cx| {
+            for (_, _, ed) in ws.pane_tree().all_editors() {
+                assert!(
+                    !ed.read(cx).buffer().is_dirty(),
+                    "expected all auto-saved buffers to be clean"
+                );
+            }
+        });
+        let text_a = std::fs::read_to_string(&file_a).unwrap();
+        let text_b = std::fs::read_to_string(&file_b).unwrap();
+        assert!(text_a.contains("// edit a"), "first.rs was not saved: {text_a:?}");
+        assert!(text_b.contains("// edit b"), "second.rs was not saved: {text_b:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn workspace_async_dirty_close_save_resolves_tab_by_entity_not_stale_index(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!("seef_ui_close_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_clean = dir.join("clean.rs");
+        let file_target = dir.join("target.rs");
+        let file_keep = dir.join("keep.rs");
+        std::fs::write(&file_clean, "fn clean() {}\n").unwrap();
+        std::fs::write(&file_target, "fn target() {}\n").unwrap();
+        std::fs::write(&file_keep, "fn keep() {}\n").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let buf_clean =
+            TextBuffer::open_file_tiered(BufferId(910), &file_clean, LineEnding::Lf).unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf_clean, config, theme, bus, commands, None, None, None, None, None, window, cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws, window, cx| {
+            ws.open_file_tab(file_target.clone(), window, cx).unwrap();
+            ws.open_file_tab(file_keep.clone(), window, cx).unwrap();
+            let editors = ws.pane_tree().all_editors();
+            assert_eq!(editors.len(), 3);
+
+            // Make index 1 (target.rs) and index 2 (keep.rs) dirty.
+            editors[1].2.update(cx, |e, cx| {
+                e.handle_action(EditorAction::InsertText("// saved target\n".into()), cx);
+            });
+            editors[2].2.update(cx, |e, cx| {
+                e.handle_action(EditorAction::InsertText("// unsaved keep\n".into()), cx);
+            });
+
+            // Prompt dirty close on index 1 (target.rs), then start async save (clears modal).
+            ws.close_tab(1, window, cx);
+            ws.resolve_pending_close_save(window, cx);
+
+            // While async write is in flight, close clean tab 0 so target shifts 1 -> 0 and keep shifts 2 -> 1!
+            ws.close_tab(0, window, cx);
+        });
+
+        cx.run_until_parked();
+
+        view.read_with(cx, |ws, cx| {
+            assert_eq!(ws.tab_count(), 1, "only keep.rs should remain open");
+            let remaining = ws.active_editor().unwrap().read(cx);
+            assert_eq!(remaining.buffer().path(), Some(&file_keep));
+            assert!(
+                remaining.buffer().is_dirty(),
+                "keep.rs must retain its unsaved edits"
+            );
+        });
+        let target_disk = std::fs::read_to_string(&file_target).unwrap();
+        assert!(
+            target_disk.contains("// saved target"),
+            "target.rs must have been saved: {target_disk:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
