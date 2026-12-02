@@ -1,6 +1,7 @@
 pub mod editor_view;
 pub mod icons;
 pub mod input;
+pub mod tabs;
 pub mod theme;
 pub mod workspace_view;
 
@@ -746,5 +747,227 @@ mod tests {
         }
         let listed = source.list("icons").unwrap();
         assert_eq!(listed.len(), 27);
+    }
+
+    #[gpui::test]
+    fn pane_tree_collapses_empty_leaf_and_dirty_tab_prompts_modal(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            let b1 = TextBuffer::from_str(BufferId(1), "one", LineEnding::Lf);
+            EditorView::new(
+                b1,
+                config.clone(),
+                theme.clone(),
+                Arc::clone(&bus),
+                Arc::clone(&commands),
+                window,
+                cx,
+            )
+        });
+
+        visual_cx.update(|window, cx| {
+            let mut tree = crate::tabs::PaneTree::new_single(view.clone());
+            let root_pane = tree.active_pane();
+
+            // Preview tab replaced by next preview tab, promoted on edit
+            let preview_a = cx.new(|cx| {
+                EditorView::new(
+                    TextBuffer::from_str(BufferId(2), "a", LineEnding::Lf),
+                    config.clone(),
+                    theme.clone(),
+                    Arc::clone(&bus),
+                    Arc::clone(&commands),
+                    window,
+                    cx,
+                )
+            });
+            let preview_b = cx.new(|cx| {
+                EditorView::new(
+                    TextBuffer::from_str(BufferId(3), "b", LineEnding::Lf),
+                    config.clone(),
+                    theme.clone(),
+                    Arc::clone(&bus),
+                    Arc::clone(&commands),
+                    window,
+                    cx,
+                )
+            });
+            tree.open_in_pane(root_pane, preview_a, true);
+            assert_eq!(tree.leaf(root_pane).unwrap().tabs.len(), 2);
+            tree.open_in_pane(root_pane, preview_b.clone(), true);
+            assert_eq!(tree.leaf(root_pane).unwrap().tabs.len(), 2); // replaced preview_a!
+
+            // Split pane vertically via dock_tab_to_zone and verify auto-collapse when closed
+            let new_pane =
+                tree.split_pane(root_pane, crate::tabs::SplitAxis::Horizontal, preview_b.clone());
+            assert_eq!(tree.leaf_ids().len(), 2);
+
+            // Dirty tab close returns PendingClosePrompt instead of closing
+            preview_b.update(cx, |ed, cx| {
+                ed.handle_action(EditorAction::InsertText("!".into()), cx)
+            });
+            let prompt = tree.close_tab(new_pane, 0, false, cx);
+            assert!(prompt.is_some());
+            assert_eq!(tree.leaf_ids().len(), 2);
+
+            // Force-closing collapses the empty non-root leaf back to 1 pane
+            assert!(tree.close_tab(new_pane, 0, true, cx).is_none());
+            assert_eq!(tree.leaf_ids().len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn pane_tree_dock_zones_tab_context_actions_and_snapshot_roundtrip(cx: &mut TestAppContext) {
+        use crate::tabs::{DropZone, PaneNode, PaneTree, SplitAxis, TabContextAction};
+
+        let (bus, commands, config, theme) = test_harness();
+        let ws_root = PathBuf::from("ws");
+        let make_buf = |id: u64, rel: &str| {
+            TextBuffer::new_with_path(BufferId(id), ws_root.join(rel), LineEnding::Lf)
+        };
+
+        let (ed1, visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(
+                make_buf(10, "src/one.rs"),
+                config.clone(),
+                theme.clone(),
+                Arc::clone(&bus),
+                Arc::clone(&commands),
+                window,
+                cx,
+            )
+        });
+
+        visual_cx.update(|window, cx| {
+            let mut new_ed = |id: u64, rel: &str, cx: &mut gpui::App| {
+                cx.new(|cx| {
+                    EditorView::new(
+                        make_buf(id, rel),
+                        config.clone(),
+                        theme.clone(),
+                        Arc::clone(&bus),
+                        Arc::clone(&commands),
+                        window,
+                        cx,
+                    )
+                })
+            };
+
+            let ed2 = new_ed(11, "src/two.rs", cx);
+            let ed3 = new_ed(12, "src/three.rs", cx);
+            let ed4 = new_ed(13, "src/four.rs", cx);
+            let ed5 = new_ed(14, "src/five.rs", cx);
+
+            let mut tree = PaneTree::new_single(ed1.clone());
+            let p1 = tree.active_pane();
+
+            // Single-tab same-pane dock is a no-op
+            tree.dock_tab_to_zone(p1, 0, p1, DropZone::Left);
+            assert_eq!(tree.leaf_ids().len(), 1);
+
+            // Add preview tab, promote it, add more tabs
+            tree.open_in_pane(p1, ed2.clone(), true);
+            assert!(tree.leaf(p1).unwrap().tabs[1].is_preview);
+            tree.promote_preview(p1, 1);
+            assert!(!tree.leaf(p1).unwrap().tabs[1].is_preview);
+
+            tree.open_in_pane(p1, ed3.clone(), false);
+            tree.open_in_pane(p1, ed4.clone(), false);
+            tree.open_in_pane(p1, ed5.clone(), false);
+
+            // TogglePin moves ed4 (idx 3) before non-pinned tabs (to idx 0) and sets is_pinned
+            let (prompt, copied) =
+                tree.apply_tab_context_action(p1, 3, TabContextAction::TogglePin, Some(&ws_root), cx);
+            assert!(prompt.is_none());
+            assert!(copied.is_none());
+            assert!(tree.leaf(p1).unwrap().tabs[0].is_pinned);
+            assert_eq!(tree.leaf(p1).unwrap().tabs[0].editor, ed4);
+
+            // CopyPath and CopyRelativePath
+            let (_, abs_path) =
+                tree.apply_tab_context_action(p1, 0, TabContextAction::CopyPath, Some(&ws_root), cx);
+            assert_eq!(
+                abs_path,
+                Some(ws_root.join("src/four.rs").to_string_lossy().into_owned())
+            );
+            let (_, rel_path) = tree.apply_tab_context_action(
+                p1,
+                0,
+                TabContextAction::CopyRelativePath,
+                Some(&ws_root),
+                cx,
+            );
+            assert_eq!(
+                rel_path,
+                Some(PathBuf::from("src/four.rs").to_string_lossy().into_owned())
+            );
+
+            // Make ed2 dirty, then CloseSaved must preserve pinned (ed4) and dirty (ed2)
+            ed2.update(cx, |ed, cx| {
+                ed.handle_action(EditorAction::InsertText("x".into()), cx)
+            });
+            let (prompt, _) =
+                tree.apply_tab_context_action(p1, 0, TabContextAction::CloseSaved, Some(&ws_root), cx);
+            assert!(prompt.is_none());
+            let remaining = &tree.leaf(p1).unwrap().tabs;
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining[0].editor, ed4);
+            assert_eq!(remaining[1].editor, ed2);
+
+            // Re-add ed1, ed3, ed5 to test CloseToRight and CloseOthers
+            tree.open_in_pane(p1, ed1.clone(), false);
+            tree.open_in_pane(p1, ed3.clone(), false);
+            tree.open_in_pane(p1, ed5.clone(), false);
+            // Tabs in p1: [ed4(pinned), ed2(dirty), ed1, ed3, ed5]
+            let (prompt, _) =
+                tree.apply_tab_context_action(p1, 2, TabContextAction::CloseToRight, Some(&ws_root), cx);
+            assert!(prompt.is_none());
+            assert_eq!(tree.leaf(p1).unwrap().tabs.len(), 3); // [ed4(pinned), ed2(dirty), ed1]
+
+            // CloseOthers on ed1 (idx 2): keeps ed4(pinned) and ed1, prompts for dirty ed2!
+            let (prompt, _) =
+                tree.apply_tab_context_action(p1, 2, TabContextAction::CloseOthers, Some(&ws_root), cx);
+            assert!(prompt.is_some());
+            assert_eq!(tree.leaf(p1).unwrap().tabs.len(), 3);
+
+            // Dock Left from same pane (splits Horizontal with source before dst)
+            tree.dock_tab_to_zone(p1, 2, p1, DropZone::Left);
+            let ids = tree.leaf_ids();
+            assert_eq!(ids.len(), 2);
+            let left_pane = ids[0];
+            assert_ne!(left_pane, p1);
+            assert_eq!(tree.leaf(left_pane).unwrap().tabs[0].editor, ed1);
+
+            // Dock Right from left_pane to p1 -> creates right pane after p1 and collapses empty left_pane
+            tree.dock_tab_to_zone(left_pane, 0, p1, DropZone::Right);
+            let ids = tree.leaf_ids();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids[0], p1);
+            let right_pane = ids[1];
+
+            // Dock Top from p1 (tab 1 = ed2) onto right_pane
+            tree.dock_tab_to_zone(p1, 1, right_pane, DropZone::Top);
+            let ids = tree.leaf_ids();
+            assert_eq!(ids.len(), 3);
+
+            // Dock Bottom from right_pane onto p1 (first add tab to right_pane)
+            tree.open_in_pane(right_pane, ed3.clone(), false);
+            tree.dock_tab_to_zone(right_pane, 1, p1, DropZone::Bottom);
+            assert_eq!(tree.leaf_ids().len(), 4);
+
+            // Verify root structure contains splits
+            assert!(matches!(tree.root(), PaneNode::Split { axis: SplitAxis::Horizontal, .. }));
+
+            // Dock Center moves tab into dst_pane and collapses empty source
+            let top_pane = tree.leaf_ids()[2];
+            tree.dock_tab_to_zone(top_pane, 0, p1, DropZone::Center);
+            assert_eq!(tree.leaf_ids().len(), 3);
+
+            // Snapshot roundtrip via serde_json
+            let snap = tree.to_layout_snapshot(cx);
+            let json = serde_json::to_string(&snap).unwrap();
+            let decoded: seef_api::PaneLayoutSnapshot = serde_json::from_str(&json).unwrap();
+            assert_eq!(snap, decoded);
+        });
     }
 }
