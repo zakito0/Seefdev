@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use ropey::Rope;
-use seef_api::{BufferId, BufferReader, LineEnding, Position, Revision, TextEdit, TextSnapshot};
+use seef_api::{
+    BufferId, BufferReader, LARGE_FILE_BYTES, LargeFileTier, LineEnding, Position, Revision,
+    STREAMING_FILE_BYTES, TextEdit, TextSnapshot,
+};
 
 use crate::{
-    BufferSnapshot, CoreError, CursorMotion, Selection, SelectionSet, UndoNodeId, UndoTree,
-    coords, selection,
+    BufferSnapshot, CoreError, CursorMotion, Selection, SelectionSet, StreamingFileView,
+    UndoNodeId, UndoTree, coords, selection,
 };
 
 #[derive(Debug, Clone)]
@@ -34,6 +37,8 @@ pub struct TextBuffer {
     last_saved_revision: Option<Revision>,
     revision_nodes: Vec<Option<UndoNodeId>>,
     active_tx: Option<ActiveTransaction>,
+    file_tier: LargeFileTier,
+    streaming_view: Option<Arc<StreamingFileView>>,
 }
 
 impl TextBuffer {
@@ -50,6 +55,8 @@ impl TextBuffer {
             last_saved_revision: None,
             revision_nodes: vec![Some(UndoNodeId(0))],
             active_tx: None,
+            file_tier: LargeFileTier::Full,
+            streaming_view: None,
         }
     }
 
@@ -77,6 +84,8 @@ impl TextBuffer {
             last_saved_revision: None,
             revision_nodes: vec![Some(UndoNodeId(0))],
             active_tx: None,
+            file_tier: LargeFileTier::Full,
+            streaming_view: None,
         }
     }
 
@@ -104,6 +113,71 @@ impl TextBuffer {
         Ok(buffer)
     }
 
+    /// Opens a file using default large-file thresholds (`LARGE_FILE_BYTES` and `STREAMING_FILE_BYTES`).
+    pub fn open_file_tiered(
+        id: BufferId,
+        path: impl AsRef<Path>,
+        default_line_ending: LineEnding,
+    ) -> Result<Self, CoreError> {
+        Self::open_file_with_thresholds(
+            id,
+            path,
+            default_line_ending,
+            LARGE_FILE_BYTES,
+            STREAMING_FILE_BYTES,
+        )
+    }
+
+    /// Opens a file classified against explicit byte thresholds, streaming `>= streaming_threshold`
+    /// files in read-only mode without loading content into the rope.
+    pub fn open_file_with_thresholds(
+        id: BufferId,
+        path: impl AsRef<Path>,
+        default_line_ending: LineEnding,
+        large_threshold: u64,
+        streaming_threshold: u64,
+    ) -> Result<Self, CoreError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let byte_len = std::fs::metadata(&path_buf)?.len();
+        let tier = if byte_len >= streaming_threshold {
+            LargeFileTier::ReadOnlyStreaming
+        } else if byte_len >= large_threshold {
+            LargeFileTier::LargeEditable
+        } else {
+            LargeFileTier::Full
+        };
+
+        if tier == LargeFileTier::ReadOnlyStreaming {
+            tracing::debug!(
+                buffer_id = id.0,
+                path = %path_buf.display(),
+                byte_len,
+                "opening read-only streaming buffer"
+            );
+            let view = Arc::new(StreamingFileView::open(id, path_buf.clone())?);
+            let line_ending = view.line_ending();
+            return Ok(Self {
+                id,
+                path: Some(Arc::new(path_buf)),
+                rope: Rope::new(),
+                revision: Revision(0),
+                line_ending,
+                selections: SelectionSet::default(),
+                history: UndoTree::new(),
+                saved_node: UndoNodeId(0),
+                last_saved_revision: None,
+                revision_nodes: vec![Some(UndoNodeId(0))],
+                active_tx: None,
+                file_tier: LargeFileTier::ReadOnlyStreaming,
+                streaming_view: Some(view),
+            });
+        }
+
+        let mut buffer = Self::open_file(id, &path_buf, default_line_ending)?;
+        buffer.file_tier = tier;
+        Ok(buffer)
+    }
+
     pub fn id(&self) -> BufferId {
         self.id
     }
@@ -124,24 +198,62 @@ impl TextBuffer {
         self.line_ending = line_ending;
     }
 
+    pub fn file_tier(&self) -> LargeFileTier {
+        self.file_tier
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.file_tier == LargeFileTier::ReadOnlyStreaming || self.streaming_view.is_some()
+    }
+
+    pub fn streaming_view(&self) -> Option<&Arc<StreamingFileView>> {
+        self.streaming_view.as_ref()
+    }
+
     pub fn rope(&self) -> &Rope {
         &self.rope
     }
 
     pub fn len_bytes(&self) -> usize {
-        self.rope.len_bytes()
+        if let Some(view) = &self.streaming_view {
+            view.len_bytes()
+        } else {
+            self.rope.len_bytes()
+        }
     }
 
     pub fn len_chars(&self) -> usize {
-        self.rope.len_chars()
+        if let Some(view) = &self.streaming_view {
+            view.len_chars()
+        } else {
+            self.rope.len_chars()
+        }
     }
 
     pub fn len_lines(&self) -> usize {
-        self.rope.len_lines()
+        self.total_lines_tiered()
+    }
+
+    pub fn total_lines_tiered(&self) -> usize {
+        if let Some(view) = &self.streaming_view {
+            view.len_lines()
+        } else {
+            self.rope.len_lines()
+        }
+    }
+
+    pub fn line_without_ending_tiered(&self, line_idx: usize) -> Option<String> {
+        if let Some(view) = &self.streaming_view {
+            view.line_without_ending(line_idx)
+        } else {
+            let slice = self.rope.get_line(line_idx)?;
+            let len = coords::line_len_chars_no_ending(&self.rope, line_idx)?;
+            Some(slice.slice(0..len).to_string())
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rope.len_bytes() == 0
+        self.len_bytes() == 0
     }
 
     pub fn selections(&self) -> &SelectionSet {
@@ -158,6 +270,9 @@ impl TextBuffer {
     }
 
     pub fn is_dirty(&self) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         self.history.current_node_id() != self.saved_node || self.active_tx.is_some()
     }
 
@@ -172,10 +287,16 @@ impl TextBuffer {
     }
 
     pub fn save_to_writer(&self, writer: impl std::io::Write) -> Result<(), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         self.snapshot().write_to(writer)
     }
 
     pub fn save_to_path(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let path_buf = path.as_ref().to_path_buf();
         tracing::debug!(buffer_id = self.id.0, path = %path_buf.display(), "saving text buffer");
         let snapshot = self.snapshot();
@@ -262,6 +383,9 @@ impl TextBuffer {
         new_selections: Option<SelectionSet>,
         label: Option<String>,
     ) -> Result<(Revision, Vec<TextEdit>), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         if edits.is_empty() {
             return Ok((self.revision, Vec::new()));
         }
@@ -378,6 +502,9 @@ impl TextBuffer {
     }
 
     pub fn begin_transaction(&mut self, label: Option<String>) -> Result<(), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         if self.active_tx.is_some() {
             return Err(CoreError::TransactionAlreadyActive);
         }
@@ -391,6 +518,9 @@ impl TextBuffer {
     }
 
     pub fn commit_transaction(&mut self) -> Result<Revision, CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let tx = self
             .active_tx
             .take()
@@ -410,6 +540,9 @@ impl TextBuffer {
     }
 
     pub fn rollback_transaction(&mut self) -> Result<Revision, CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let tx = self
             .active_tx
             .take()
@@ -425,6 +558,9 @@ impl TextBuffer {
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<(Revision, Vec<TextEdit>), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let normalized_text = coords::normalize_crlf(text);
         let inserted_chars = normalized_text.chars().count();
         let mut edits = Vec::with_capacity(self.selections.len());
@@ -542,6 +678,9 @@ impl TextBuffer {
     }
 
     pub fn backspace(&mut self) -> Result<(Revision, Vec<TextEdit>), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let mut char_ranges = Vec::with_capacity(self.selections.len());
         let mut pre_edit_carets = Vec::with_capacity(self.selections.len());
         for sel in self.selections.all() {
@@ -560,6 +699,9 @@ impl TextBuffer {
     }
 
     pub fn delete_forward(&mut self) -> Result<(Revision, Vec<TextEdit>), CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         let max_char = self.rope.len_chars();
         let mut char_ranges = Vec::with_capacity(self.selections.len());
         let mut pre_edit_carets = Vec::with_capacity(self.selections.len());
@@ -600,6 +742,9 @@ impl TextBuffer {
     }
 
     pub fn undo(&mut self) -> Result<Option<(Revision, Vec<TextEdit>)>, CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         if self.active_tx.is_some() {
             return Err(CoreError::TransactionAlreadyActive);
         }
@@ -622,6 +767,9 @@ impl TextBuffer {
     }
 
     pub fn redo(&mut self) -> Result<Option<(Revision, Vec<TextEdit>)>, CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         if self.active_tx.is_some() {
             return Err(CoreError::TransactionAlreadyActive);
         }
@@ -647,6 +795,9 @@ impl TextBuffer {
         &mut self,
         branch_idx: usize,
     ) -> Result<Option<(Revision, Vec<TextEdit>)>, CoreError> {
+        if self.is_read_only() {
+            return Err(CoreError::ReadOnlyBuffer);
+        }
         if self.active_tx.is_some() {
             return Err(CoreError::TransactionAlreadyActive);
         }
@@ -694,8 +845,13 @@ impl BufferReader for BufferStore {
 
     fn snapshot(&self, id: BufferId) -> Option<Arc<dyn TextSnapshot>> {
         let map = self.buffers.read().expect("buffer store poisoned");
-        map.get(&id)
-            .map(|buf| Arc::new(buf.snapshot()) as Arc<dyn TextSnapshot>)
+        map.get(&id).map(|buf| {
+            if let Some(view) = buf.streaming_view() {
+                Arc::clone(view) as Arc<dyn TextSnapshot>
+            } else {
+                Arc::new(buf.snapshot()) as Arc<dyn TextSnapshot>
+            }
+        })
     }
 
     fn apply_edits(&self, id: BufferId, edits: Vec<TextEdit>) -> anyhow::Result<Revision> {

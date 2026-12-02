@@ -5,6 +5,7 @@ pub mod history;
 pub mod interner;
 pub mod selection;
 pub mod snapshot;
+pub mod stream_buffer;
 
 pub use buffer::{BufferStore, TextBuffer};
 pub use error::CoreError;
@@ -13,6 +14,7 @@ pub use interner::{Interner, Symbol};
 pub use seef_api::LineEnding;
 pub use selection::{CursorMotion, Selection, SelectionSet};
 pub use snapshot::BufferSnapshot;
+pub use stream_buffer::StreamingFileView;
 
 #[cfg(test)]
 mod tests {
@@ -21,8 +23,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use seef_api::{
-        BufferId, BufferReader, CoreEvent, EventBus, FlumeEventBus, Position, Revision, TextEdit,
-        TextSnapshot,
+        BufferId, BufferReader, CoreEvent, EventBus, FlumeEventBus, LargeFileTier, Position,
+        Revision, TextEdit, TextSnapshot,
     };
 
     use super::*;
@@ -558,6 +560,172 @@ mod tests {
         );
         buf.undo().unwrap();
         assert!(!buf.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_file_view_handles_utf8_across_chunk_boundaries_and_rejects_edits() {
+        let dir = std::env::temp_dir().join(format!("seef_core_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.log");
+
+        // Craft content where 4-byte emoji crosses a 64-byte chunk boundary
+        let mut content = String::new();
+        for i in 0..40 {
+            content.push_str(&format!("line-{i:02}-🦀-payload-0123456789abcdef-🚀\n"));
+        }
+        std::fs::write(&file, content.as_bytes()).unwrap();
+
+        let view = StreamingFileView::open_with_chunk_size(BufferId(50), file.clone(), 64).unwrap();
+        assert_eq!(view.len_lines(), 41); // 40 lines + trailing empty line
+        assert!(view.line_str(0).unwrap().contains("line-00-🦀"));
+        assert!(view.line_str(39).unwrap().contains("line-39-🦀"));
+
+        // Open through tiered API with small test thresholds
+        let mut buf =
+            TextBuffer::open_file_with_thresholds(BufferId(51), &file, LineEnding::Lf, 100, 500)
+                .unwrap();
+        assert_eq!(buf.file_tier(), LargeFileTier::ReadOnlyStreaming);
+        assert!(buf.is_read_only());
+        assert!(matches!(
+            buf.insert_text("x"),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert_eq!(buf.total_lines_tiered(), 41);
+        assert!(
+            buf.line_without_ending_tiered(15)
+                .unwrap()
+                .contains("line-15-🦀")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiered_file_opening_handles_full_large_editable_and_streaming_utf8_boundaries() {
+        let dir = std::env::temp_dir().join(format!("seef_core_tiers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Full tier (< large_threshold)
+        let small_path = dir.join("small.txt");
+        std::fs::write(&small_path, b"hello\nworld\n").unwrap();
+        let small_buf = TextBuffer::open_file_with_thresholds(
+            BufferId(60),
+            &small_path,
+            LineEnding::Lf,
+            100,
+            500,
+        )
+        .unwrap();
+        assert_eq!(small_buf.file_tier(), LargeFileTier::Full);
+        assert!(!small_buf.is_read_only());
+        assert_eq!(small_buf.total_lines_tiered(), 3);
+        assert_eq!(
+            small_buf.line_without_ending_tiered(1).as_deref(),
+            Some("world")
+        );
+
+        // 2. LargeEditable tier (large_threshold <= bytes < streaming_threshold)
+        let medium_path = dir.join("medium.txt");
+        let medium_content = "a".repeat(150);
+        std::fs::write(&medium_path, medium_content.as_bytes()).unwrap();
+        let mut med_buf = TextBuffer::open_file_with_thresholds(
+            BufferId(61),
+            &medium_path,
+            LineEnding::Lf,
+            100,
+            500,
+        )
+        .unwrap();
+        assert_eq!(med_buf.file_tier(), LargeFileTier::LargeEditable);
+        assert!(!med_buf.is_read_only());
+        med_buf.insert_text("!").unwrap();
+        assert!(med_buf.is_dirty());
+
+        // 3. Exact 64-byte UTF-8 boundary split & CRLF boundary split & sparse checkpoints (> 64 lines)
+        // Line 0: 62 ASCII bytes + 4-byte emoji '🦀' (bytes 62..66, crossing byte 64!) + "end\r\n"
+        // Ensure a CRLF also crosses a 64-byte chunk boundary and total lines > 64 for checkpoints
+        let exact_path = dir.join("exact_boundary.log");
+        let mut raw = String::new();
+        let line0 = format!("{}🦀end", "A".repeat(62));
+        assert_eq!(line0.len(), 62 + 4 + 3);
+        raw.push_str(&line0);
+        raw.push_str("\r\n"); // bytes 69..71
+        // Pad line 1 so its \r\n lands right at bytes 127..129 (crossing 128!)
+        let pad_len = 127 - raw.len();
+        raw.push_str(&"B".repeat(pad_len));
+        raw.push_str("\r\n"); // \r at 127, \n at 128!
+        for i in 2..100 {
+            raw.push_str(&format!("row-{i:03}-中🦀\r\n"));
+        }
+        std::fs::write(&exact_path, raw.as_bytes()).unwrap();
+
+        let view =
+            StreamingFileView::open_with_chunk_size(BufferId(62), exact_path.clone(), 64).unwrap();
+        assert_eq!(view.line_ending(), LineEnding::CrLf);
+        assert_eq!(view.len_bytes(), raw.len());
+        assert_eq!(view.len_chars(), raw.chars().count());
+        assert_eq!(view.len_lines(), 101); // 100 lines + trailing empty line
+        assert_eq!(view.line_str(0).as_deref(), Some(line0.as_str()));
+        assert_eq!(
+            view.line_str(1).as_deref(),
+            Some("B".repeat(pad_len).as_str())
+        );
+        assert_eq!(view.line_str(63).as_deref(), Some("row-063-中🦀"));
+        assert_eq!(view.line_str(64).as_deref(), Some("row-064-中🦀"));
+        assert_eq!(view.line_str(99).as_deref(), Some("row-099-中🦀"));
+        assert_eq!(view.line_str(100).as_deref(), Some(""));
+        assert_eq!(view.line_str(101), None);
+        assert_eq!(view.byte_slice_string(62..66).as_deref(), Some("🦀"));
+
+        // Verify all mutating APIs reject ReadOnlyStreaming buffer
+        let mut ro_buf = TextBuffer::open_file_with_thresholds(
+            BufferId(63),
+            &exact_path,
+            LineEnding::Lf,
+            100,
+            500,
+        )
+        .unwrap();
+        assert_eq!(ro_buf.file_tier(), LargeFileTier::ReadOnlyStreaming);
+        assert!(ro_buf.is_read_only());
+        assert!(matches!(
+            ro_buf.insert_text("a"),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert!(matches!(
+            ro_buf.insert_newline(),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert!(matches!(ro_buf.backspace(), Err(CoreError::ReadOnlyBuffer)));
+        assert!(matches!(
+            ro_buf.delete_forward(),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert!(matches!(
+            ro_buf.apply_edits(vec![]),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert!(matches!(ro_buf.undo(), Err(CoreError::ReadOnlyBuffer)));
+        assert!(matches!(ro_buf.redo(), Err(CoreError::ReadOnlyBuffer)));
+        assert!(matches!(
+            ro_buf.begin_transaction(None),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+        assert!(matches!(
+            ro_buf.save_to_path(&exact_path),
+            Err(CoreError::ReadOnlyBuffer)
+        ));
+
+        // BufferStore snapshot works for ReadOnlyStreaming without loading into Rope
+        let store = BufferStore::new();
+        store.insert(ro_buf);
+        let snap = store.snapshot(BufferId(63)).unwrap();
+        assert_eq!(snap.len_lines(), 101);
+        assert_eq!(snap.line_str(0).as_deref(), Some(line0.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

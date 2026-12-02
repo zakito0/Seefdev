@@ -33,4 +33,7 @@ pub enum CoreError {
 
     #[error("an edit transaction is already active")]
     TransactionAlreadyActive,
+
+    #[error("buffer is read-only")]
+    ReadOnlyBuffer,
 }
