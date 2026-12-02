@@ -1,10 +1,12 @@
 pub mod folding;
 pub mod highlight;
 pub mod language;
+pub mod outline;
 pub mod parser;
 
 pub use highlight::map_spans_to_theme_colors;
 pub use language::LanguageId;
+pub use outline::extract_document_symbols;
 pub use parser::SyntaxEngine;
 
 #[cfg(test)]
@@ -13,7 +15,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use seef_api::{BufferId, CoreEvent, EventBus, FlumeEventBus, Revision, SyntaxProvider, TextEdit, Theme};
+    use seef_api::{BufferId, CoreEvent, EventBus, FlumeEventBus, HighlightSpan, MAX_LINE_HIGHLIGHT_CHARS, Revision, SymbolKind, SyntaxProvider, TextEdit, Theme};
 
     use super::*;
 
@@ -190,5 +192,108 @@ mod tests {
         assert!(spans1.iter().any(|s| s.token == "string" && &new_src[s.range.clone()] == "\"hello\""));
         engine.clear_buffer(id);
         assert_eq!(engine.cached_revision(id), None);
+    }
+
+    #[test]
+    fn document_symbols_extracts_nested_outline_for_rust_ts_python_and_c() {
+        let engine = SyntaxEngine::new();
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        assert!(
+            engine
+                .document_symbols(BufferId(299), Revision(0), Some(Path::new("notes.txt")), "hello")
+                .is_empty()
+        );
+        assert_eq!(engine.loaded_grammar_count(), 0);
+
+        let rs = concat!(
+            "pub struct Engine { x: i32 }\n",
+            "pub enum Mode { Fast, Safe }\n",
+            "pub trait Runner { fn step(&self); }\n",
+            "pub const LIMIT: usize = 10;\n",
+            "pub mod sub {\n",
+            "    pub fn inside() {}\n",
+            "}\n",
+            "impl Engine {\n",
+            "    pub fn run(&self) {}\n",
+            "}\n",
+            "impl Runner for Engine {\n",
+            "    fn step(&self) {}\n",
+            "}\n",
+            "fn helper() {}\n",
+        );
+        let syms = engine.document_symbols(BufferId(300), Revision(0), Some(Path::new("lib.rs")), rs);
+        assert!(syms.iter().any(|s| s.name == "Engine" && s.kind == SymbolKind::Struct));
+        assert!(syms.iter().any(|s| s.name == "Mode" && s.kind == SymbolKind::Enum));
+        assert!(syms.iter().any(|s| s.name == "Runner" && s.kind == SymbolKind::Trait && s.children.iter().any(|c| c.name == "step")));
+        assert!(syms.iter().any(|s| s.name == "LIMIT" && s.kind == SymbolKind::Constant));
+        assert!(syms.iter().any(|s| s.name == "sub" && s.kind == SymbolKind::Module && s.children.iter().any(|c| c.name == "inside" && c.kind == SymbolKind::Function)));
+        assert!(syms.iter().any(|s| s.name == "impl Engine" && s.children.iter().any(|c| c.name == "run" && c.kind == SymbolKind::Method)));
+        assert!(syms.iter().any(|s| s.name == "impl Runner for Engine" && s.children.iter().any(|c| c.name == "step" && c.kind == SymbolKind::Method)));
+        assert!(syms.iter().any(|s| s.name == "helper" && s.kind == SymbolKind::Function));
+
+        let ts = concat!(
+            "export interface Config {\n",
+            "  port: number;\n",
+            "}\n",
+            "export class Server {\n",
+            "  start(): void {}\n",
+            "}\n",
+            "export function boot() {}\n",
+        );
+        let ts_syms = engine.document_symbols(BufferId(301), Revision(0), Some(Path::new("server.ts")), ts);
+        assert!(ts_syms.iter().any(|s| s.name == "Config" && s.kind == SymbolKind::Interface));
+        assert!(ts_syms.iter().any(|s| s.name == "Server" && s.kind == SymbolKind::Class && s.children.iter().any(|c| c.name == "start" && c.kind == SymbolKind::Method)));
+        assert!(ts_syms.iter().any(|s| s.name == "boot" && s.kind == SymbolKind::Function));
+
+        let tsx = "class Widget { render() { return <div />; } }\nfunction App() { return <Widget />; }\n";
+        let tsx_syms = engine.document_symbols(BufferId(306), Revision(0), Some(Path::new("app.tsx")), tsx);
+        assert!(tsx_syms.iter().any(|s| s.name == "Widget" && s.kind == SymbolKind::Class && s.children.iter().any(|c| c.name == "render" && c.kind == SymbolKind::Method)));
+        assert!(tsx_syms.iter().any(|s| s.name == "App" && s.kind == SymbolKind::Function));
+
+        let py = "class Worker:\n    def execute(self):\n        pass\ndef top():\n    pass\n";
+        let py_syms = engine.document_symbols(BufferId(302), Revision(0), Some(Path::new("w.py")), py);
+        assert!(py_syms.iter().any(|s| s.name == "Worker" && s.kind == SymbolKind::Class && s.children.iter().any(|c| c.name == "execute" && c.kind == SymbolKind::Method)));
+        assert!(py_syms.iter().any(|s| s.name == "top" && s.kind == SymbolKind::Function));
+
+        let c_src = concat!(
+            "struct Point { int x; int y; };\n",
+            "enum Color { RED, BLUE };\n",
+            "int *alloc_buf(int n) { return 0; }\n",
+            "int compute(struct Point *p) {\n",
+            "    return p->x;\n",
+            "}\n",
+        );
+        let c_syms = engine.document_symbols(BufferId(303), Revision(0), Some(Path::new("geom.c")), c_src);
+        assert!(c_syms.iter().any(|s| s.name == "Point" && s.kind == SymbolKind::Struct));
+        assert!(c_syms.iter().any(|s| s.name == "Color" && s.kind == SymbolKind::Enum));
+        assert!(c_syms.iter().any(|s| s.name == "alloc_buf" && s.kind == SymbolKind::Function));
+        assert!(c_syms.iter().any(|s| s.name == "compute" && s.kind == SymbolKind::Function && s.children.is_empty()));
+    }
+
+    #[test]
+    fn minified_single_line_is_capped_and_panic_isolated() {
+        let engine = SyntaxEngine::new();
+        let minified = format!("const a = \"{}\"; function endFn() {{}}", "x".repeat(120_000));
+        let spans = engine.highlight_buffer(BufferId(304), Revision(0), Some(Path::new("bundle.ts")), &minified);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.range.end <= MAX_LINE_HIGHLIGHT_CHARS));
+
+        let prefix = "function before() { return 1; }\n";
+        let huge_line = format!("const big = \"{}\"; function middleEnd() {{}}\n", "é".repeat(60_000));
+        let suffix = "function after() { return 2; }\n";
+        let multi = format!("{prefix}{huge_line}{suffix}");
+        let multi_spans = engine.highlight_buffer(BufferId(305), Revision(0), Some(Path::new("multi.ts")), &multi);
+        let line1_start = prefix.len();
+        let line1_cap = line1_start + MAX_LINE_HIGHLIGHT_CHARS;
+        let line2_start = prefix.len() + huge_line.len();
+        assert!(multi_spans.iter().any(|s| s.range.start < line1_start && &multi[s.range.clone()] == "before"));
+        assert!(multi_spans.iter().all(|s| !(s.range.start >= line1_start && s.range.start < line2_start && s.range.end > line1_cap)));
+        assert!(multi_spans.iter().all(|s| multi.is_char_boundary(s.range.start) && multi.is_char_boundary(s.range.end)));
+        assert!(multi_spans.iter().any(|s| s.range.start >= line2_start && &multi[s.range.clone()] == "after"));
+
+        let isolated: Vec<HighlightSpan> = parser::run_isolated("test_panic", || {
+            panic!("simulated tree-sitter panic");
+        });
+        assert!(isolated.is_empty());
     }
 }
