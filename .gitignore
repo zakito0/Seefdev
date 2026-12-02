@@ -1,0 +1,22 @@
+# Rust / Cargo build artifacts
+/target/
+/e2e/target/
+**/*.rs.bk
+*.pdb
+
+# Node / JS / Python / build caches
+node_modules/
+__pycache__/
+.venv/
+dist/
+.next/
+.turbo/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Superpowers SDD scratch workspace
+/.superpowers/
+/.worktrees/

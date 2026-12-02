@@ -1,0 +1,17 @@
+[package]
+name = "seef-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seef-api.workspace = true
+seef-core.workspace = true
+gpui.workspace = true
+flume.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true

@@ -1,0 +1,733 @@
+pub mod editor_view;
+pub mod input;
+pub mod theme;
+pub mod workspace_view;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use gpui::{
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
+};
+use seef_api::{
+    BufferId, CommandRegistry, Config, EventBus, GitProvider, LspProvider, Renderer,
+    SyntaxProvider, TerminalProvider, Theme, WorkspaceProvider,
+};
+use seef_core::TextBuffer;
+
+pub use editor_view::EditorView;
+pub use workspace_view::{InlinePromptKind, OverlayMode, WorkspaceView};
+
+pub type WorkspaceFactory = Arc<dyn Fn(PathBuf) -> Arc<dyn WorkspaceProvider> + Send + Sync>;
+pub type GitFactory = Arc<dyn Fn(PathBuf) -> Arc<dyn GitProvider> + Send + Sync>;
+pub type TerminalFactory =
+    Arc<dyn Fn(&Path) -> anyhow::Result<Arc<dyn TerminalProvider>> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct UiRendererHandle {
+    pending_theme: Arc<Mutex<Option<Theme>>>,
+    pending_redraw: Arc<Mutex<Option<BufferId>>>,
+}
+
+impl UiRendererHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn take_pending_theme(&self) -> Option<Theme> {
+        self.pending_theme.lock().expect("renderer lock").take()
+    }
+
+    pub fn take_pending_redraw(&self) -> Option<BufferId> {
+        self.pending_redraw.lock().expect("renderer lock").take()
+    }
+}
+
+impl Renderer for UiRendererHandle {
+    fn request_redraw(&self, buffer_id: Option<BufferId>) {
+        if let Some(id) = buffer_id {
+            *self.pending_redraw.lock().expect("renderer lock") = Some(id);
+        }
+    }
+
+    fn set_theme(&self, theme: Theme) {
+        *self.pending_theme.lock().expect("renderer lock") = Some(theme);
+    }
+}
+
+pub struct UiLaunchConfig {
+    pub initial_buffer: TextBuffer,
+    pub config: Config,
+    pub theme: Theme,
+    pub event_bus: Arc<dyn EventBus>,
+    pub commands: Arc<CommandRegistry>,
+    pub syntax: Option<Arc<dyn SyntaxProvider>>,
+    pub workspace: Option<Arc<dyn WorkspaceProvider>>,
+    pub lsp: Option<Arc<dyn LspProvider>>,
+    pub terminal: Option<Arc<dyn TerminalProvider>>,
+    pub git: Option<Arc<dyn GitProvider>>,
+    pub workspace_factory: Option<WorkspaceFactory>,
+    pub git_factory: Option<GitFactory>,
+    pub terminal_factory: Option<TerminalFactory>,
+}
+
+pub fn launch_gui(launch: UiLaunchConfig) -> anyhow::Result<()> {
+    let title = launch
+        .initial_buffer
+        .path()
+        .map(|p| format!("Seef — {}", p.display()))
+        .or_else(|| {
+            launch.workspace.as_ref().map(|w| {
+                let root = std::fs::canonicalize(w.root()).unwrap_or_else(|_| w.root().to_path_buf());
+                let name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root.display().to_string());
+                format!("Seef — {name}")
+            })
+        })
+        .unwrap_or_else(|| "Seef IDE".to_string());
+
+    tracing::info!(window_title = %title, "launching native gpui window");
+
+    Application::new().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let result = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                window_min_size: Some(size(px(640.0), px(400.0))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = WorkspaceView::new(
+                        launch.initial_buffer,
+                        launch.config,
+                        launch.theme,
+                        launch.event_bus,
+                        launch.commands,
+                        launch.syntax,
+                        launch.workspace,
+                        launch.lsp,
+                        launch.terminal,
+                        launch.git,
+                        window,
+                        cx,
+                    );
+                    view.set_factories(
+                        launch.workspace_factory,
+                        launch.git_factory,
+                        launch.terminal_factory,
+                    );
+                    view
+                })
+            },
+        );
+        if let Err(err) = result {
+            tracing::error!(error = %err, "failed to open seef window");
+        }
+        cx.activate(true);
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use gpui::{Keystroke, TestAppContext};
+    use seef_api::{
+        BufferId, CommandRegistry, Config, CoreEvent, EventBus, FileEntry, FlumeEventBus,
+        LineEnding, Position, SearchMatch, TextSnapshot, Theme, WorkspaceProvider,
+    };
+    use seef_core::{CursorMotion, TextBuffer};
+
+    use crate::input::{EditorAction, map_keystroke_to_action, map_keystroke_with_keymaps};
+
+    use super::*;
+
+    fn test_harness() -> (Arc<dyn EventBus>, Arc<CommandRegistry>, Config, Theme) {
+        let bus: Arc<dyn EventBus> = Arc::new(FlumeEventBus::new());
+        let commands = Arc::new(CommandRegistry::new(Arc::clone(&bus)));
+        (bus, commands, Config::default(), Theme::default())
+    }
+
+    struct StubWorkspace {
+        root: PathBuf,
+        entries: Vec<FileEntry>,
+    }
+
+    impl WorkspaceProvider for StubWorkspace {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn list_entries(&self) -> anyhow::Result<Vec<FileEntry>> {
+            Ok(self.entries.clone())
+        }
+
+        fn fuzzy_find(&self, query: &str, limit: usize) -> anyhow::Result<Vec<FileEntry>> {
+            Ok(self
+                .entries
+                .iter()
+                .filter(|e| {
+                    !e.is_dir
+                        && e.relative_path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())
+                })
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        fn search_text(&self, query: &str, max_results: usize) -> anyhow::Result<Vec<SearchMatch>> {
+            Ok((0..1)
+                .take(max_results)
+                .map(|_| SearchMatch {
+                    path: self.root.join("main.rs"),
+                    line: 0,
+                    col: 0,
+                    line_text: format!("matched {query}"),
+                })
+                .collect())
+        }
+    }
+
+    #[gpui::test]
+    fn test_editor_view_initialization_and_virtualized_cache(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let content = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let buf = TextBuffer::from_str(BufferId(1), &content, LineEnding::Lf);
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(buf, config, theme, bus, commands, window, cx)
+        });
+
+        view.update(visual_cx, |view, _cx| {
+            let first = view.visible_lines_cached(0..3);
+            assert_eq!(first, vec!["line 0", "line 1", "line 2"]);
+            let within_overscan = view.visible_lines_cached(3..6);
+            assert_eq!(within_overscan, vec!["line 3", "line 4", "line 5"]);
+        });
+    }
+
+    #[gpui::test]
+    fn test_editor_view_typing_navigation_and_undo_redo(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(2), "abc", LineEnding::Lf);
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(buf, config, theme, bus, commands, window, cx)
+        });
+
+        visual_cx.simulate_keystrokes("end ! enter x y backspace");
+        view.read_with(visual_cx, |v, _| {
+            assert_eq!(v.buffer().snapshot().text(), "abc!\nx");
+            assert_eq!(v.buffer().primary_position(), Position { line: 1, col: 1 });
+        });
+
+        visual_cx.simulate_keystrokes("shift-left backspace");
+        view.read_with(visual_cx, |v, _| {
+            assert_eq!(v.buffer().snapshot().text(), "abc!\n");
+            assert_eq!(v.buffer().primary_position(), Position { line: 1, col: 0 });
+        });
+
+        view.update(visual_cx, |v, cx| {
+            v.handle_action(EditorAction::Undo, cx);
+            assert_eq!(v.buffer().snapshot().text(), "abc!\nx");
+            v.handle_action(EditorAction::Redo, cx);
+            assert_eq!(v.buffer().snapshot().text(), "abc!\n");
+            v.handle_action(
+                EditorAction::Move {
+                    motion: CursorMotion::DocumentStart,
+                    extend: false,
+                },
+                cx,
+            );
+            assert_eq!(v.buffer().primary_position(), Position { line: 0, col: 0 });
+        });
+    }
+
+    #[gpui::test]
+    fn test_editor_view_primary_save_off_main_thread(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("seef_ui_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sample.txt");
+        std::fs::write(&file_path, b"hello\r\nworld").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let rx = bus.subscribe();
+        let buf = TextBuffer::open_file(BufferId(3), &file_path, LineEnding::Lf).unwrap();
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(buf, config, theme, Arc::clone(&bus), commands, window, cx)
+        });
+
+        let mut gpui_mods = gpui::Modifiers::default();
+        #[cfg(target_os = "macos")]
+        {
+            gpui_mods.platform = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            gpui_mods.control = true;
+        }
+        let save_ks = Keystroke {
+            modifiers: gpui_mods,
+            key: "s".to_string(),
+            key_char: None,
+        };
+        let mapped = map_keystroke_to_action(&save_ks, 4, true);
+        assert_eq!(mapped, Some(EditorAction::Save));
+
+        view.update(visual_cx, |v, cx| {
+            v.handle_action(EditorAction::InsertText("!".to_string()), cx);
+            assert!(v.buffer().is_dirty());
+            v.handle_action(mapped.unwrap(), cx);
+        });
+
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, _| {
+            assert!(!v.buffer().is_dirty());
+            assert!(v.status_message().starts_with("Saved "));
+        });
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"!hello\r\nworld");
+
+        let mut saw_saved = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::BufferSaved { id, path } = ev
+                && id == BufferId(3)
+                && path == file_path
+            {
+                saw_saved = true;
+            }
+        }
+        assert!(saw_saved, "expected CoreEvent::BufferSaved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn test_editor_view_event_bus_triggers_redraw(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(7), "line0", LineEnding::Lf);
+
+        let (view, _visual_cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(buf, config, theme, Arc::clone(&bus), commands, window, cx)
+        });
+
+        let before = view.read_with(cx, |v, _| v.event_redraw_count());
+        bus.publish(CoreEvent::SyntaxUpdated {
+            id: BufferId(7),
+            revision: seef_api::Revision(0),
+        });
+        cx.run_until_parked();
+
+        let after = view.read_with(cx, |v, _| v.event_redraw_count());
+        assert!(after > before, "expected EventBus event to trigger view update");
+    }
+
+    #[test]
+    fn test_altgr_ctrl_alt_printable_key_char_mapping_and_custom_keymaps() {
+        let altgr_mods = gpui::Modifiers {
+            control: true,
+            alt: true,
+            shift: false,
+            platform: false,
+            function: false,
+        };
+        let at_ks = Keystroke {
+            modifiers: altgr_mods,
+            key: "q".to_string(),
+            key_char: Some("@".to_string()),
+        };
+        assert_eq!(
+            map_keystroke_to_action(&at_ks, 4, true),
+            Some(EditorAction::InsertText("@".to_string()))
+        );
+
+        let mut cfg = Config::default();
+        cfg.keymaps
+            .insert("palette.open".to_string(), "primary+shift+p".to_string());
+        let mut gpui_mods = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            gpui_mods.platform = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            gpui_mods.control = true;
+        }
+        let palette_ks = Keystroke {
+            modifiers: gpui_mods,
+            key: "p".to_string(),
+            key_char: None,
+        };
+        assert_eq!(
+            map_keystroke_with_keymaps(&palette_ks, 4, true, &cfg.keymaps),
+            Some(EditorAction::ToggleCommandPalette)
+        );
+    }
+
+    #[gpui::test]
+    fn test_workspace_view_tabs_splits_overlays_and_theme_reload(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("seef_ui_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("main.rs");
+        let file_b = dir.join("lib.rs");
+        std::fs::write(&file_a, "fn main() {}\n").unwrap();
+        std::fs::write(&file_b, "pub fn lib() {}\n").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let ws: Arc<dyn WorkspaceProvider> = Arc::new(StubWorkspace {
+            root: dir.clone(),
+            entries: vec![
+                FileEntry {
+                    path: file_a.clone(),
+                    relative_path: PathBuf::from("main.rs"),
+                    is_dir: false,
+                    depth: 0,
+                },
+                FileEntry {
+                    path: file_b.clone(),
+                    relative_path: PathBuf::from("lib.rs"),
+                    is_dir: false,
+                    depth: 0,
+                },
+            ],
+        });
+
+        let buf = TextBuffer::open_file(BufferId(1), &file_a, LineEnding::Lf).unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf,
+                config,
+                theme,
+                bus,
+                commands,
+                None,
+                Some(ws),
+                None,
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            assert_eq!(ws_view.tab_count(), 1);
+            assert!(ws_view.sidebar_visible());
+            ws_view.open_file_tab(file_b.clone(), window, cx).unwrap();
+            assert_eq!(ws_view.tab_count(), 2);
+
+            ws_view.toggle_split_pane(window, cx);
+            assert!(ws_view.has_split_pane());
+
+            ws_view.open_overlay(OverlayMode::FuzzyFinder, cx);
+            ws_view.set_overlay_query("lib".to_string(), cx);
+            assert_eq!(ws_view.overlay_result_count(), 1);
+
+            ws_view.open_overlay(OverlayMode::ProjectSearch, cx);
+            ws_view.set_overlay_query("fn".to_string(), cx);
+            assert_eq!(ws_view.overlay_result_count(), 1);
+
+            ws_view.set_theme(Theme::seef_light(), cx);
+            assert_eq!(ws_view.theme().name, "seef-light");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn test_line_number_gutter_sidebar_command_palette_and_keymap_reload(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PaletteCmd(Arc<AtomicUsize>);
+        impl seef_api::CommandHandler for PaletteCmd {
+            fn id(&self) -> &'static str {
+                "workspace.refresh"
+            }
+            fn execute(&self, _args: serde_json::Value) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (bus, commands, mut config, theme) = test_harness();
+        let calls = Arc::new(AtomicUsize::new(0));
+        commands.register(Arc::new(PaletteCmd(Arc::clone(&calls))));
+
+        let buf = TextBuffer::from_str(BufferId(90), "a\nb\nc", LineEnding::Lf);
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf,
+                config.clone(),
+                theme,
+                bus,
+                Arc::clone(&commands),
+                None,
+                None,
+                None,
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            // Line number gutter config check
+            let editor = ws_view.active_editor().unwrap().clone();
+            assert!(editor.read(cx).config().editor.show_line_numbers);
+
+            // Sidebar toggle
+            assert!(!ws_view.sidebar_visible());
+            ws_view.handle_workspace_action(EditorAction::ToggleSidebar, window, cx);
+            assert!(ws_view.sidebar_visible());
+
+            // Command Palette filters & dispatch
+            ws_view.open_overlay(OverlayMode::CommandPalette, cx);
+            ws_view.set_overlay_query("refresh".to_string(), cx);
+            assert_eq!(ws_view.overlay_result_count(), 1);
+            commands.dispatch_default("workspace.refresh").unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Live keymap reload
+            config
+                .keymaps
+                .insert("workspace.refresh".to_string(), "primary+r".to_string());
+            editor.update(cx, |ed, cx| ed.set_config(config.clone(), cx));
+            let mut mods = gpui::Modifiers::default();
+            #[cfg(target_os = "macos")]
+            {
+                mods.platform = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                mods.control = true;
+            }
+            let ks = Keystroke {
+                modifiers: mods,
+                key: "r".to_string(),
+                key_char: None,
+            };
+            assert_eq!(
+                map_keystroke_with_keymaps(&ks, 4, true, &editor.read(cx).config().keymaps),
+                Some(EditorAction::DispatchCommand("workspace.refresh".to_string()))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_workspace_single_keystroke_no_double_typing(cx: &mut TestAppContext) {
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::from_str(BufferId(101), "", LineEnding::Lf);
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(
+                buf, config, theme, bus, commands, None, None, None, None, None, window, cx,
+            )
+        });
+
+        // Type into focused EditorView nested inside WorkspaceView; each keystroke must insert ONCE.
+        visual_cx.simulate_keystrokes("h e l l o");
+        view.read_with(visual_cx, |ws_view, cx| {
+            let text = ws_view
+                .active_editor()
+                .expect("active editor")
+                .read(cx)
+                .buffer()
+                .snapshot()
+                .text();
+            assert_eq!(text, "hello", "keystrokes must not be duplicated");
+        });
+
+        // Typing inside Quick Open overlay must NOT mutate the editor buffer.
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            ws_view.open_overlay_focused(OverlayMode::FuzzyFinder, window, cx);
+        });
+        visual_cx.simulate_keystrokes("a b c escape");
+        view.read_with(visual_cx, |ws_view, cx| {
+            assert_eq!(ws_view.overlay_mode(), OverlayMode::None);
+            let text = ws_view
+                .active_editor()
+                .expect("active editor")
+                .read(cx)
+                .buffer()
+                .snapshot()
+                .text();
+            assert_eq!(text, "hello");
+        });
+    }
+
+    struct FsStubWorkspace {
+        root: PathBuf,
+    }
+
+    impl FsStubWorkspace {
+        fn scan_entries(root: &Path) -> Vec<FileEntry> {
+            let mut entries = Vec::new();
+            fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                let mut items: Vec<_> = rd.flatten().collect();
+                items.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
+                for item in items {
+                    let path = item.path();
+                    let is_dir = path.is_dir();
+                    let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+                    out.push(FileEntry {
+                        path: path.clone(),
+                        relative_path: rel,
+                        is_dir,
+                        depth,
+                    });
+                    if is_dir {
+                        walk(base, &path, depth + 1, out);
+                    }
+                }
+            }
+            walk(root, root, 0, &mut entries);
+            entries
+        }
+    }
+
+    impl WorkspaceProvider for FsStubWorkspace {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn list_entries(&self) -> anyhow::Result<Vec<FileEntry>> {
+            Ok(Self::scan_entries(&self.root))
+        }
+
+        fn fuzzy_find(&self, query: &str, limit: usize) -> anyhow::Result<Vec<FileEntry>> {
+            Ok(Self::scan_entries(&self.root)
+                .into_iter()
+                .filter(|e| {
+                    !e.is_dir
+                        && e.relative_path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())
+                })
+                .take(limit)
+                .collect())
+        }
+
+        fn search_text(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<SearchMatch>> {
+            Ok(Vec::new())
+        }
+
+        fn create_file(&self, rel_path: &Path) -> anyhow::Result<PathBuf> {
+            let full = self.root.join(rel_path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&full, "")?;
+            Ok(full)
+        }
+
+        fn create_dir(&self, rel_path: &Path) -> anyhow::Result<PathBuf> {
+            let full = self.root.join(rel_path);
+            std::fs::create_dir_all(&full)?;
+            Ok(full)
+        }
+    }
+
+    #[gpui::test]
+    fn test_workspace_explorer_create_file_and_folder_and_switch_workspace(cx: &mut TestAppContext) {
+        let dir_a = std::env::temp_dir().join(format!("seef_ui_exp_a_{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("seef_ui_exp_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_b.join("notes.txt"), "hello from b\n").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let ws_a: Arc<dyn WorkspaceProvider> = Arc::new(FsStubWorkspace {
+            root: dir_a.clone(),
+        });
+        let ws_factory: WorkspaceFactory =
+            Arc::new(|root| Arc::new(FsStubWorkspace { root }) as Arc<dyn WorkspaceProvider>);
+
+        let buf = TextBuffer::from_str(BufferId(200), "", LineEnding::Lf);
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            let mut ws_view = WorkspaceView::new(
+                buf,
+                config,
+                theme,
+                bus,
+                commands,
+                None,
+                Some(ws_a),
+                None,
+                None,
+                None,
+                window,
+                cx,
+            );
+            ws_view.set_factories(Some(ws_factory), None, None);
+            ws_view
+        });
+
+        // Create a folder via inline prompt
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            ws_view.start_inline_prompt(InlinePromptKind::NewFolder, window, cx);
+            assert!(ws_view.inline_prompt_active());
+        });
+        visual_cx.simulate_keystrokes("s r c enter");
+        assert!(dir_a.join("src").is_dir());
+
+        // Create a file inside the newly selected folder via inline prompt
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            ws_view.start_inline_prompt(InlinePromptKind::NewFile, window, cx);
+        });
+        visual_cx.simulate_keystrokes("a p p . r s enter");
+        assert!(dir_a.join("src/app.rs").is_file());
+
+        view.read_with(visual_cx, |ws_view, cx| {
+            assert_eq!(ws_view.tab_count(), 2);
+            let active_path = ws_view
+                .active_editor()
+                .and_then(|e| e.read(cx).buffer().path().cloned());
+            assert_eq!(active_path, Some(dir_a.join("src/app.rs")));
+        });
+
+        // Close active tab and switch workspace to dir_b
+        view.update_in(visual_cx, |ws_view, window, cx| {
+            ws_view.close_tab(1, window, cx);
+            assert_eq!(ws_view.tab_count(), 1);
+            ws_view.switch_workspace(dir_b.clone(), window, cx);
+            assert_eq!(ws_view.workspace_root(), Some(dir_b.clone()));
+            assert_eq!(ws_view.visible_sidebar_count(), 1);
+            assert_eq!(ws_view.tab_count(), 0);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+}
