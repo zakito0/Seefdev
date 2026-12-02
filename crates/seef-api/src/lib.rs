@@ -4,6 +4,7 @@ pub mod error;
 pub mod events;
 pub mod input;
 pub mod platform;
+pub mod session;
 pub mod subsystems;
 pub mod theme;
 pub mod types;
@@ -13,6 +14,7 @@ pub use config::*;
 pub use error::*;
 pub use events::*;
 pub use input::*;
+pub use session::*;
 pub use subsystems::*;
 pub use theme::*;
 pub use types::*;
@@ -216,5 +218,182 @@ mod tests {
         assert_eq!(found_dotted.as_deref(), Some(dotted_exe.as_path()));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn phase_a_contracts_tiers_events_config_and_session_roundtrip() {
+        assert_eq!(LargeFileTier::for_byte_len(1024), LargeFileTier::Full);
+        assert_eq!(
+            LargeFileTier::for_byte_len(LARGE_FILE_BYTES - 1),
+            LargeFileTier::Full
+        );
+        assert_eq!(
+            LargeFileTier::for_byte_len(LARGE_FILE_BYTES),
+            LargeFileTier::LargeEditable
+        );
+        assert_eq!(
+            LargeFileTier::for_byte_len(STREAMING_FILE_BYTES - 1),
+            LargeFileTier::LargeEditable
+        );
+        assert_eq!(
+            LargeFileTier::for_byte_len(STREAMING_FILE_BYTES),
+            LargeFileTier::ReadOnlyStreaming
+        );
+
+        let cfg = Config::default();
+        assert!(cfg.editor.show_minimap);
+        assert_eq!(cfg.editor.auto_save_delay_ms, None);
+        assert_eq!(cfg.editor.max_line_highlight_chars, 10_000);
+        assert_eq!(cfg.editor.max_indexed_files, 250_000);
+        assert_eq!(cfg.editor.max_tree_depth, 64);
+        assert!(!cfg.editor.show_hidden_files);
+        assert!(!cfg.editor.show_ignored_files);
+
+        let state = WorkspaceSessionState::default();
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: WorkspaceSessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, state);
+
+        let split_state = WorkspaceSessionState {
+            panes: PaneLayoutSnapshot::Split {
+                horizontal: true,
+                ratios: vec![0.5, 0.5],
+                children: vec![
+                    PaneLayoutSnapshot::Leaf {
+                        tabs: vec![PathBuf::from("src/lib.rs")],
+                        active_tab: 0,
+                        pinned_tabs: vec![0],
+                    },
+                    PaneLayoutSnapshot::default(),
+                ],
+            },
+            ..WorkspaceSessionState::default()
+        };
+        let split_json = serde_json::to_string(&split_state).unwrap();
+        let split_decoded: WorkspaceSessionState = serde_json::from_str(&split_json).unwrap();
+        assert_eq!(split_decoded, split_state);
+
+        let bus = FlumeEventBus::new();
+        let rx = bus.subscribe();
+        bus.publish(CoreEvent::WorkspaceBatchChanged {
+            paths: vec![PathBuf::from("src/lib.rs")],
+        });
+        bus.publish(CoreEvent::NotificationToast {
+            level: ToastLevel::Warning,
+            message: "capped".into(),
+        });
+        assert!(matches!(
+            rx.recv().unwrap(),
+            CoreEvent::WorkspaceBatchChanged { .. }
+        ));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            CoreEvent::NotificationToast {
+                level: ToastLevel::Warning,
+                ..
+            }
+        ));
+
+        struct DummySyntax;
+        impl SyntaxProvider for DummySyntax {
+            fn language_for_path(&self, _: &std::path::Path) -> Option<String> {
+                None
+            }
+            fn highlight_buffer(
+                &self,
+                _: BufferId,
+                _: Revision,
+                _: Option<&std::path::Path>,
+                _: &str,
+            ) -> Vec<HighlightSpan> {
+                Vec::new()
+            }
+            fn folding_ranges(
+                &self,
+                _: BufferId,
+                _: Revision,
+                _: Option<&std::path::Path>,
+                _: &str,
+            ) -> Vec<FoldRange> {
+                Vec::new()
+            }
+            fn on_buffer_edited(
+                &self,
+                _: BufferId,
+                _: Revision,
+                _: Revision,
+                _: Option<&std::path::Path>,
+                _: &[TextEdit],
+                _: &str,
+            ) {
+            }
+            fn clear_buffer(&self, _: BufferId) {}
+        }
+        assert!(DummySyntax
+            .document_symbols(BufferId(1), Revision(1), None, "fn main() {}")
+            .is_empty());
+
+        struct DummyWorkspace(PathBuf);
+        impl WorkspaceProvider for DummyWorkspace {
+            fn root(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn list_entries(&self) -> anyhow::Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            fn fuzzy_find(&self, _: &str, _: usize) -> anyhow::Result<Vec<FileEntry>> {
+                Ok(vec![FileEntry {
+                    path: self.0.join("a.rs"),
+                    relative_path: PathBuf::from("a.rs"),
+                    is_dir: false,
+                    depth: 1,
+                }])
+            }
+            fn search_text(&self, _: &str, _: usize) -> anyhow::Result<Vec<SearchMatch>> {
+                Ok(Vec::new())
+            }
+        }
+        let ws = DummyWorkspace(PathBuf::from("."));
+        assert!(ws.list_dir(std::path::Path::new(""), false, false).is_err());
+        assert!(ws
+            .rename_path(std::path::Path::new("a"), std::path::Path::new("b"))
+            .is_err());
+        assert!(ws.duplicate_path(std::path::Path::new("a")).is_err());
+        assert!(ws.trash_path(std::path::Path::new("a")).is_err());
+        assert!(ws
+            .move_path(std::path::Path::new("a"), std::path::Path::new("dir"))
+            .is_err());
+        assert!(ws.reveal_in_os(std::path::Path::new("a")).is_err());
+        let (rx, cancel) = ws.stream_fuzzy_find("a", 10);
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert_eq!(rx.recv().unwrap().len(), 1);
+
+        struct DummyGit;
+        impl GitProvider for DummyGit {
+            fn status_summary(&self) -> anyhow::Result<GitStatusSummary> {
+                Ok(GitStatusSummary::default())
+            }
+            fn gutter_diffs(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+            ) -> anyhow::Result<Vec<GutterDiff>> {
+                Ok(Vec::new())
+            }
+            fn stage_path(&self, _: &std::path::Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn unstage_path(&self, _: &std::path::Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(DummyGit.file_statuses().unwrap().is_empty());
+        assert_eq!(
+            DummyGit
+                .head_file_text(std::path::Path::new("a.rs"))
+                .unwrap(),
+            None
+        );
+        assert!(DummyGit.commit_staged("msg").is_err());
     }
 }

@@ -84,6 +84,15 @@ pub fn serialize_core_event(event: &CoreEvent) -> serde_json::Value {
             "type": "WorkspaceFileChanged",
             "path": path,
         }),
+        CoreEvent::WorkspaceBatchChanged { paths } => serde_json::json!({
+            "type": "WorkspaceBatchChanged",
+            "paths": paths,
+        }),
+        CoreEvent::NotificationToast { level, message } => serde_json::json!({
+            "type": "NotificationToast",
+            "level": level,
+            "message": message,
+        }),
         CoreEvent::CommandDispatched { name, args } => serde_json::json!({
             "type": "CommandDispatched",
             "name": name,

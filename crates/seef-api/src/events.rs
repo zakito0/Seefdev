@@ -3,6 +3,22 @@ use std::sync::Mutex;
 
 use crate::{BufferId, Revision, TextEdit};
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum ToastLevel {
+    Info,
+    Warning,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     BufferOpened { id: BufferId, path: Option<PathBuf> },
@@ -13,6 +29,8 @@ pub enum CoreEvent {
     DiagnosticsUpdated { id: BufferId },
     GitStatusChanged { root: PathBuf },
     WorkspaceFileChanged { path: PathBuf },
+    WorkspaceBatchChanged { paths: Vec<PathBuf> },
+    NotificationToast { level: ToastLevel, message: String },
     CommandDispatched { name: String, args: serde_json::Value },
 }
 

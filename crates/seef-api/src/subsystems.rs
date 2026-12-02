@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::{BufferId, ColorToken, LineEnding, Position, Revision, TextEdit, Theme};
 
@@ -106,6 +107,36 @@ pub struct FoldRange {
     pub end_line: usize,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Class,
+    Interface,
+    Module,
+    Constant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub range: Range<Position>,
+    pub children: Vec<DocumentSymbol>,
+}
+
 pub trait SyntaxProvider: Send + Sync {
     fn language_for_path(&self, path: &Path) -> Option<String>;
     fn highlight_buffer(
@@ -122,6 +153,15 @@ pub trait SyntaxProvider: Send + Sync {
         path: Option<&Path>,
         text: &str,
     ) -> Vec<FoldRange>;
+    fn document_symbols(
+        &self,
+        _id: BufferId,
+        _revision: Revision,
+        _path: Option<&Path>,
+        _text: &str,
+    ) -> Vec<DocumentSymbol> {
+        Vec::new()
+    }
     fn on_buffer_edited(
         &self,
         id: BufferId,
@@ -156,12 +196,56 @@ pub trait WorkspaceProvider: Send + Sync {
     fn fuzzy_find(&self, query: &str, limit: usize) -> anyhow::Result<Vec<FileEntry>>;
     fn search_text(&self, query: &str, max_results: usize) -> anyhow::Result<Vec<SearchMatch>>;
 
+    fn list_dir(
+        &self,
+        _rel_dir: &Path,
+        _include_hidden: bool,
+        _include_ignored: bool,
+    ) -> anyhow::Result<Vec<FileEntry>> {
+        anyhow::bail!("list_dir is not supported by this workspace provider")
+    }
+
     fn create_file(&self, _rel_path: &Path) -> anyhow::Result<PathBuf> {
         anyhow::bail!("create_file is not supported by this workspace provider")
     }
 
     fn create_dir(&self, _rel_path: &Path) -> anyhow::Result<PathBuf> {
         anyhow::bail!("create_dir is not supported by this workspace provider")
+    }
+
+    fn rename_path(&self, _from_rel: &Path, _to_rel: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("rename_path is not supported by this workspace provider")
+    }
+
+    fn duplicate_path(&self, _rel: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("duplicate_path is not supported by this workspace provider")
+    }
+
+    fn trash_path(&self, _rel: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("trash_path is not supported by this workspace provider")
+    }
+
+    fn move_path(&self, _from_rel: &Path, _target_dir_rel: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("move_path is not supported by this workspace provider")
+    }
+
+    fn reveal_in_os(&self, _rel: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("reveal_in_os is not supported by this workspace provider")
+    }
+
+    fn stream_fuzzy_find(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> (flume::Receiver<Vec<FileEntry>>, Arc<AtomicBool>) {
+        let (tx, rx) = flume::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(entries) = self.fuzzy_find(query, limit)
+            && !entries.is_empty()
+        {
+            let _ = tx.send(entries);
+        }
+        (rx, cancel)
     }
 
     fn refresh(&self) {}
@@ -206,6 +290,22 @@ pub struct GutterDiff {
     pub kind: GutterDiffKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum GitFileStatusKind {
+    Added,
+    Modified,
+    Deleted,
+    Untracked,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitFileStatus {
+    pub relative_path: PathBuf,
+    pub staged: Option<GitFileStatusKind>,
+    pub worktree: Option<GitFileStatusKind>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GitStatusSummary {
     pub branch: Option<String>,
@@ -218,4 +318,16 @@ pub trait GitProvider: Send + Sync {
     fn gutter_diffs(&self, file_path: &Path, buffer_text: &str) -> anyhow::Result<Vec<GutterDiff>>;
     fn stage_path(&self, file_path: &Path) -> anyhow::Result<()>;
     fn unstage_path(&self, file_path: &Path) -> anyhow::Result<()>;
+
+    fn file_statuses(&self) -> anyhow::Result<Vec<GitFileStatus>> {
+        Ok(Vec::new())
+    }
+
+    fn head_file_text(&self, _file_path: &Path) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn commit_staged(&self, _message: &str) -> anyhow::Result<String> {
+        anyhow::bail!("commit_staged is not supported by this git provider")
+    }
 }

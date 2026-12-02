@@ -104,7 +104,9 @@ impl EditorView {
                     CoreEvent::BufferSaved { .. }
                     | CoreEvent::GitStatusChanged { .. }
                     | CoreEvent::WorkspaceFileChanged { .. }
+                    | CoreEvent::WorkspaceBatchChanged { .. }
                     | CoreEvent::CommandDispatched { .. } => true,
+                    CoreEvent::NotificationToast { .. } => false,
                 };
                 if !should_notify {
                     continue;

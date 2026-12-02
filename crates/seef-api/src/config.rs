@@ -2,6 +2,41 @@ use std::collections::HashMap;
 
 use crate::LineEnding;
 
+pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
+pub const STREAMING_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_LINE_HIGHLIGHT_CHARS: usize = 10_000;
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum LargeFileTier {
+    #[default]
+    Full,
+    LargeEditable,
+    ReadOnlyStreaming,
+}
+
+impl LargeFileTier {
+    /// Classifies a file size in bytes into the corresponding editor handling tier.
+    pub const fn for_byte_len(len: u64) -> Self {
+        if len >= STREAMING_FILE_BYTES {
+            Self::ReadOnlyStreaming
+        } else if len >= LARGE_FILE_BYTES {
+            Self::LargeEditable
+        } else {
+            Self::Full
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -13,6 +48,13 @@ pub struct EditorConfig {
     pub show_line_numbers: bool,
     pub overscan_lines: usize,
     pub default_line_ending: Option<LineEnding>,
+    pub show_minimap: bool,
+    pub auto_save_delay_ms: Option<u64>,
+    pub max_line_highlight_chars: usize,
+    pub max_indexed_files: usize,
+    pub max_tree_depth: usize,
+    pub show_hidden_files: bool,
+    pub show_ignored_files: bool,
 }
 
 impl Default for EditorConfig {
@@ -26,6 +68,13 @@ impl Default for EditorConfig {
             show_line_numbers: true,
             overscan_lines: 8,
             default_line_ending: None,
+            show_minimap: true,
+            auto_save_delay_ms: None,
+            max_line_highlight_chars: MAX_LINE_HIGHLIGHT_CHARS,
+            max_indexed_files: 250_000,
+            max_tree_depth: 64,
+            show_hidden_files: false,
+            show_ignored_files: false,
         }
     }
 }
