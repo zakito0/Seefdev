@@ -293,6 +293,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn commit_staged_handles_partial_and_blank_repo_identity_config() {
+        // Case 1: repo-local .git/config sets only user.name = "OnlyName" without user.email
+        let dir1 = temp_git_dir();
+        let _repo1 = gix::init(&dir1).expect("init gix repo");
+        let cfg1 = dir1.join(".git/config");
+        let existing1 = std::fs::read_to_string(&cfg1).unwrap();
+        std::fs::write(&cfg1, format!("{existing1}\n[user]\n\tname = OnlyName\n")).unwrap();
+
+        let f1 = dir1.join("one.txt");
+        std::fs::write(&f1, "hello\n").unwrap();
+        let bus1: Arc<dyn EventBus> = Arc::new(FlumeEventBus::new());
+        let git1 = GitService::discover(&dir1, bus1).unwrap();
+        git1.stage_path(&f1).unwrap();
+        let oid1 = git1.commit_staged("feat: partial identity").unwrap();
+        assert!(oid1.len() >= 7);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Case 2: repo-local .git/config sets whitespace-only user.name and user.email
+        let dir2 = temp_git_dir();
+        let _repo2 = gix::init(&dir2).expect("init gix repo");
+        let cfg2 = dir2.join(".git/config");
+        let existing2 = std::fs::read_to_string(&cfg2).unwrap();
+        std::fs::write(
+            &cfg2,
+            format!("{existing2}\n[user]\n\tname = \"   \"\n\temail = \"   \"\n"),
+        )
+        .unwrap();
+
+        let f2 = dir2.join("two.txt");
+        std::fs::write(&f2, "world\n").unwrap();
+        let bus2: Arc<dyn EventBus> = Arc::new(FlumeEventBus::new());
+        let git2 = GitService::discover(&dir2, bus2).unwrap();
+        git2.stage_path(&f2).unwrap();
+        let oid2 = git2.commit_staged("feat: blank identity fallback").unwrap();
+        assert!(oid2.len() >= 7);
+        let reopened2 = gix::open_opts(&dir2, gix::open::Options::isolated()).unwrap();
+        let head_commit = reopened2.head_commit().unwrap();
+        let author = head_commit.author().unwrap();
+        assert_eq!(author.name, "Seef User");
+        assert_eq!(author.email, "seef@local");
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     fn temp_git_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "seef_git_test_{}_{:?}",

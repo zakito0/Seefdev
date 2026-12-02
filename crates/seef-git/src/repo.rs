@@ -496,16 +496,23 @@ impl GitProvider for GitService {
 
         if let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(&abs_path) {
             anyhow::ensure!(!meta.is_dir(), "cannot stage a directory: {rel}");
-            let bytes = std::fs::read(&abs_path)?;
-            let oid = repo.write_blob(&bytes)?.detach();
-            let stat = gix::index::entry::Stat::from_fs(&meta).unwrap_or_default();
-            let mode = if meta.is_symlink() {
-                gix::index::entry::Mode::SYMLINK
-            } else if meta.is_executable() {
-                gix::index::entry::Mode::FILE_EXECUTABLE
+            let (oid, mode) = if meta.is_symlink() {
+                let target = std::fs::read_link(&abs_path)?;
+                let target_bstr = gix::path::into_bstr(&target);
+                (
+                    repo.write_blob(target_bstr.as_ref())?.detach(),
+                    gix::index::entry::Mode::SYMLINK,
+                )
             } else {
-                gix::index::entry::Mode::FILE
+                let bytes = std::fs::read(&abs_path)?;
+                let mode = if meta.is_executable() {
+                    gix::index::entry::Mode::FILE_EXECUTABLE
+                } else {
+                    gix::index::entry::Mode::FILE
+                };
+                (repo.write_blob(&bytes)?.detach(), mode)
             };
+            let stat = gix::index::entry::Stat::from_fs(&meta).unwrap_or_default();
             index.dangerously_push_entry(
                 stat,
                 oid,
@@ -600,10 +607,16 @@ impl GitProvider for GitService {
 
         let tree_oid = build_tree_from_entries(&repo, &index_entries)?;
         let sig = resolve_signature(&repo);
-        if repo.committer().is_none() {
+        let has_valid_committer = matches!(
+            repo.committer(),
+            Some(Ok(c)) if !c.name.trim().is_empty() && !c.email.trim().is_empty()
+        );
+        if !has_valid_committer {
             let mut cfg = repo.config_snapshot_mut();
             cfg.set_value(&gix::config::tree::User::NAME, sig.name.as_bstr())?;
             cfg.set_value(&gix::config::tree::User::EMAIL, sig.email.as_bstr())?;
+            cfg.set_value(&gix::config::tree::Committer::NAME, sig.name.as_bstr())?;
+            cfg.set_value(&gix::config::tree::Committer::EMAIL, sig.email.as_bstr())?;
             cfg.commit()?;
         }
         let commit_id = repo.commit_as(
