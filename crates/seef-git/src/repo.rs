@@ -459,6 +459,12 @@ fn resolve_signature(repo: &gix::Repository) -> gix::actor::Signature {
 }
 
 impl GitProvider for GitService {
+    fn branch_name(&self) -> anyhow::Result<Option<String>> {
+        let root = self.resolve_root()?;
+        let repo = open_isolated(&root)?;
+        Ok(repo.head_name()?.map(|n| n.shorten().to_string()))
+    }
+
     fn status_summary(&self) -> anyhow::Result<GitStatusSummary> {
         let root = self.resolve_root()?;
         let repo = open_isolated(&root)?;

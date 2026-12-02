@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -72,12 +73,14 @@ pub struct EditorView {
     cached_gutter_diffs: Vec<GutterDiff>,
     cached_diagnostics: Vec<Diagnostic>,
     inline_diff_base: Option<String>,
-    inline_diff_base_lines: Option<Vec<String>>,
+    inline_diff_markers: HashMap<usize, String>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     line_cache: Option<LineWindowCache>,
     _event_task: Task<()>,
     pending_save_task: Option<Task<()>>,
+    git_diff_gen: u64,
+    _git_diff_task: Option<Task<()>>,
     save_in_flight: bool,
     queued_save: bool,
     show_status_bar: bool,
@@ -141,13 +144,17 @@ impl EditorView {
                     event,
                     CoreEvent::GitStatusChanged { .. } | CoreEvent::BufferSaved { .. }
                 );
+                let is_edited = matches!(event, CoreEvent::BufferEdited { .. });
                 if this
                     .update(cx, |view, cx| {
                         if is_diag {
                             view.refresh_diagnostics();
                         }
+                        if is_edited && view.inline_diff_base.is_some() {
+                            view.recompute_inline_diff_markers();
+                        }
                         if is_git {
-                            view.refresh_git_diffs();
+                            view.refresh_git_diffs_async(cx);
                         }
                         view.event_redraw_count += 1;
                         cx.notify();
@@ -178,12 +185,14 @@ impl EditorView {
             cached_gutter_diffs: Vec::new(),
             cached_diagnostics: Vec::new(),
             inline_diff_base: None,
-            inline_diff_base_lines: None,
+            inline_diff_markers: HashMap::new(),
             focus_handle,
             scroll_handle,
             line_cache: None,
             _event_task: event_task,
             pending_save_task: None,
+            git_diff_gen: 0,
+            _git_diff_task: None,
             save_in_flight: false,
             queued_save: false,
             show_status_bar: true,
@@ -191,7 +200,7 @@ impl EditorView {
             event_redraw_count: 0,
         };
         view.refresh_diagnostics();
-        view.refresh_git_diffs();
+        view.refresh_git_diffs_async(cx);
         view
     }
 
@@ -256,10 +265,8 @@ impl EditorView {
     }
 
     pub fn set_inline_diff_base(&mut self, head_text: Option<String>, cx: &mut Context<Self>) {
-        self.inline_diff_base_lines = head_text
-            .as_deref()
-            .map(|text| text.lines().map(str::to_string).collect());
         self.inline_diff_base = head_text;
+        self.recompute_inline_diff_markers();
         cx.notify();
     }
 
@@ -272,20 +279,20 @@ impl EditorView {
     }
 
     pub fn inline_diff_marker_for_line(&self, line_ix: usize) -> Option<String> {
-        let base_lines = self.inline_diff_base_lines.as_ref()?;
-        let diff = self.cached_gutter_diffs.iter().find(|d| d.line == line_ix)?;
-        match diff.kind {
-            GutterDiffKind::Modified | GutterDiffKind::Deleted => {
-                let old = base_lines.get(line_ix).map(String::as_str).unwrap_or("");
-                let (preview, omitted) = Self::truncated_line_display(old, 80);
-                if omitted > 0 {
-                    Some(format!("- {preview}..."))
-                } else {
-                    Some(format!("- {preview}"))
-                }
-            }
-            GutterDiffKind::Added => None,
+        self.inline_diff_markers.get(&line_ix).cloned()
+    }
+
+    fn recompute_inline_diff_markers(&mut self) {
+        let Some(base_text) = self.inline_diff_base.as_deref() else {
+            self.inline_diff_markers.clear();
+            return;
+        };
+        if self.buffer.file_tier() == LargeFileTier::ReadOnlyStreaming {
+            self.inline_diff_markers.clear();
+            return;
         }
+        let current_text = self.buffer.text_snapshot().text();
+        self.inline_diff_markers = compute_inline_diff_markers(base_text, &current_text);
     }
 
     pub fn language_label(&self) -> String {
@@ -321,7 +328,7 @@ impl EditorView {
                     lsp.notify_buffer_saved(buffer_id, saved_path);
                 });
             }
-            self.refresh_git_diffs();
+            self.refresh_git_diffs_async(cx);
         }
         self.event_bus.publish(CoreEvent::BufferSaved {
             id: buffer_id,
@@ -354,6 +361,7 @@ impl EditorView {
     pub fn refresh_git_diffs(&mut self) {
         if self.buffer.file_tier() != LargeFileTier::Full {
             self.cached_gutter_diffs.clear();
+            self.recompute_inline_diff_markers();
             return;
         }
         if let Some(git) = self.git.clone()
@@ -365,6 +373,47 @@ impl EditorView {
                 Some(Err(_)) | None => self.cached_gutter_diffs.clear(),
             }
         }
+        if self.inline_diff_base.is_some() {
+            self.recompute_inline_diff_markers();
+        }
+    }
+
+    pub fn refresh_git_diffs_async(&mut self, cx: &mut Context<Self>) {
+        self.git_diff_gen = self.git_diff_gen.wrapping_add(1);
+        let generation = self.git_diff_gen;
+        if self.buffer.file_tier() != LargeFileTier::Full {
+            self._git_diff_task = None;
+            self.cached_gutter_diffs.clear();
+            self.recompute_inline_diff_markers();
+            return;
+        }
+        let (Some(git), Some(path)) = (self.git.clone(), self.buffer.path().cloned()) else {
+            self._git_diff_task = None;
+            return;
+        };
+        let text = self.buffer.text_snapshot().text();
+        let bus = Arc::clone(&self.event_bus);
+        let bg = cx.background_executor().clone();
+        self._git_diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    catch_provider_panic(&bus, "Git", || git.gutter_diffs(&path, &text))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.git_diff_gen != generation {
+                    return;
+                }
+                match result {
+                    Some(Ok(diffs)) => view.cached_gutter_diffs = diffs,
+                    Some(Err(_)) | None => view.cached_gutter_diffs.clear(),
+                }
+                if view.inline_diff_base.is_some() {
+                    view.recompute_inline_diff_markers();
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
@@ -510,7 +559,16 @@ impl EditorView {
         }));
     }
 
-    fn notify_edit_observers(&mut self, old_rev: Revision, new_rev: Revision, edits: &[seef_api::TextEdit]) {
+    fn notify_edit_observers(
+        &mut self,
+        old_rev: Revision,
+        new_rev: Revision,
+        edits: &[seef_api::TextEdit],
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_diff_base.is_some() {
+            self.recompute_inline_diff_markers();
+        }
         if self.buffer.file_tier() != LargeFileTier::Full {
             return;
         }
@@ -530,7 +588,7 @@ impl EditorView {
                 });
             }
         }
-        self.refresh_git_diffs();
+        self.refresh_git_diffs_async(cx);
     }
 
     pub fn handle_action(&mut self, action: EditorAction, cx: &mut Context<Self>) {
@@ -558,7 +616,7 @@ impl EditorView {
                 if let Ok((revision, edits)) = self.buffer.insert_text(&text)
                     && !edits.is_empty()
                 {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -568,7 +626,7 @@ impl EditorView {
             }
             EditorAction::InsertNewline => {
                 if let Ok((revision, edits)) = self.buffer.insert_newline() {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -578,7 +636,7 @@ impl EditorView {
             }
             EditorAction::InsertTab => {
                 if let Ok((revision, edits)) = self.buffer.insert_text("\t") {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -590,7 +648,7 @@ impl EditorView {
                 if let Ok((revision, edits)) = self.buffer.backspace()
                     && !edits.is_empty()
                 {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -602,7 +660,7 @@ impl EditorView {
                 if let Ok((revision, edits)) = self.buffer.delete_forward()
                     && !edits.is_empty()
                 {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -618,7 +676,7 @@ impl EditorView {
             }
             EditorAction::Undo => {
                 if let Ok(Some((revision, edits))) = self.buffer.undo() {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -628,7 +686,7 @@ impl EditorView {
             }
             EditorAction::Redo => {
                 if let Ok(Some((revision, edits))) = self.buffer.redo() {
-                    self.notify_edit_observers(old_rev, revision, &edits);
+                    self.notify_edit_observers(old_rev, revision, &edits, cx);
                     self.event_bus.publish(CoreEvent::BufferEdited {
                         id: buffer_id,
                         revision,
@@ -1159,4 +1217,281 @@ impl Render for EditorView {
 
         root
     }
+}
+
+fn format_inline_diff_marker(old_line: &str) -> String {
+    let (preview, omitted) = EditorView::truncated_line_display(old_line, 80);
+    if omitted > 0 {
+        format!("- {preview}...")
+    } else {
+        format!("- {preview}")
+    }
+}
+
+fn line_similarity(a: &str, b: &str) -> u64 {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if a_trim.is_empty() && b_trim.is_empty() {
+        return 1;
+    }
+    if a_trim.is_empty() || b_trim.is_empty() {
+        return 0;
+    }
+    let prefix = a_trim
+        .bytes()
+        .zip(b_trim.bytes())
+        .take_while(|(x, y)| x == y)
+        .count() as u64;
+    let suffix = a_trim
+        .bytes()
+        .rev()
+        .zip(b_trim.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count() as u64;
+    let mut counts_a = [0u16; 256];
+    let mut counts_b = [0u16; 256];
+    for byte in a_trim.bytes() {
+        counts_a[byte as usize] = counts_a[byte as usize].saturating_add(1);
+    }
+    for byte in b_trim.bytes() {
+        counts_b[byte as usize] = counts_b[byte as usize].saturating_add(1);
+    }
+    let overlap: u64 = counts_a
+        .iter()
+        .zip(counts_b.iter())
+        .map(|(&x, &y)| u64::from(x.min(y)))
+        .sum();
+    prefix * 4 + suffix * 4 + overlap
+}
+
+fn align_smaller_to_larger(smaller: &[&str], larger: &[&str]) -> Vec<(usize, usize)> {
+    let m = smaller.len();
+    let n = larger.len();
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if m.saturating_mul(n) > 40_000 {
+        return (0..m.min(n)).map(|k| (k, k)).collect();
+    }
+    let cols = n + 1;
+    let mut dp = vec![0u64; (m + 1) * cols];
+    let mut take = vec![false; (m + 1) * cols];
+    for i in 1..=m {
+        for j in i..=n {
+            let match_score = dp[(i - 1) * cols + (j - 1)] + line_similarity(smaller[i - 1], larger[j - 1]);
+            if j == i {
+                dp[i * cols + j] = match_score;
+                take[i * cols + j] = true;
+            } else {
+                let skip_score = dp[i * cols + (j - 1)];
+                if match_score > skip_score {
+                    dp[i * cols + j] = match_score;
+                    take[i * cols + j] = true;
+                } else {
+                    dp[i * cols + j] = skip_score;
+                }
+            }
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(m);
+    let mut i = m;
+    let mut j = n;
+    while i > 0 {
+        if take[i * cols + j] {
+            pairs.push((i - 1, j - 1));
+            i -= 1;
+            j -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
+fn lcs_anchors(base: &[&str], cur: &[&str]) -> Vec<(usize, usize)> {
+    let m = base.len();
+    let n = cur.len();
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if m.saturating_mul(n) <= 2_000_000 {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in 1..=m {
+            for j in 1..=n {
+                dp[i * cols + j] = if base[i - 1] == cur[j - 1] {
+                    dp[(i - 1) * cols + (j - 1)] + 1
+                } else {
+                    dp[(i - 1) * cols + j].max(dp[i * cols + (j - 1)])
+                };
+            }
+        }
+        let mut anchors = Vec::new();
+        let mut i = m;
+        let mut j = n;
+        while i > 0 && j > 0 {
+            if base[i - 1] == cur[j - 1] {
+                anchors.push((i - 1, j - 1));
+                i -= 1;
+                j -= 1;
+            } else if dp[(i - 1) * cols + j] >= dp[i * cols + (j - 1)] {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+        }
+        anchors.reverse();
+        return anchors;
+    }
+
+    // Fallback for very large diffs: unique-line patience anchors + LIS.
+    let mut base_occ: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (ix, line) in base.iter().enumerate() {
+        let entry = base_occ.entry(*line).or_insert((0, ix));
+        entry.0 += 1;
+        entry.1 = ix;
+    }
+    let mut cur_occ: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (ix, line) in cur.iter().enumerate() {
+        let entry = cur_occ.entry(*line).or_insert((0, ix));
+        entry.0 += 1;
+        entry.1 = ix;
+    }
+    let mut candidates: Vec<(usize, usize)> = base_occ
+        .into_iter()
+        .filter_map(|(line, (b_cnt, b_ix))| {
+            if b_cnt != 1 {
+                return None;
+            }
+            let (c_cnt, c_ix) = cur_occ.get(line).copied()?;
+            if c_cnt == 1 { Some((b_ix, c_ix)) } else { None }
+        })
+        .collect();
+    candidates.sort_by_key(|&(b_ix, _)| b_ix);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut tail_cand: Vec<usize> = Vec::new();
+    let mut prev = vec![None; candidates.len()];
+    for (idx, &(_, c_ix)) in candidates.iter().enumerate() {
+        let pos = tails.partition_point(|&val| val < c_ix);
+        if pos > 0 {
+            prev[idx] = Some(tail_cand[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(c_ix);
+            tail_cand.push(idx);
+        } else {
+            tails[pos] = c_ix;
+            tail_cand[pos] = idx;
+        }
+    }
+    let mut anchors = Vec::new();
+    let mut cur_idx = tail_cand.last().copied();
+    while let Some(idx) = cur_idx {
+        anchors.push(candidates[idx]);
+        cur_idx = prev[idx];
+    }
+    anchors.reverse();
+    anchors
+}
+
+fn emit_hunk_markers(
+    base_hunk: &[&str],
+    cur_lines: &[&str],
+    cur_range: Range<usize>,
+    markers: &mut HashMap<usize, String>,
+) {
+    let d_len = base_hunk.len();
+    let i_len = cur_range.len();
+    if d_len == 0 {
+        return;
+    }
+    if i_len == 0 {
+        if !cur_lines.is_empty() {
+            let target_line = if cur_range.start < cur_lines.len() {
+                cur_range.start
+            } else {
+                cur_lines.len() - 1
+            };
+            markers
+                .entry(target_line)
+                .or_insert_with(|| format_inline_diff_marker(base_hunk[0]));
+        }
+        return;
+    }
+    if d_len == i_len {
+        for (offset, old_line) in base_hunk.iter().enumerate() {
+            markers.insert(cur_range.start + offset, format_inline_diff_marker(old_line));
+        }
+        return;
+    }
+    let cur_hunk = &cur_lines[cur_range.clone()];
+    let pairs = if d_len <= i_len {
+        align_smaller_to_larger(base_hunk, cur_hunk)
+    } else {
+        align_smaller_to_larger(cur_hunk, base_hunk)
+            .into_iter()
+            .map(|(c_ix, b_ix)| (b_ix, c_ix))
+            .collect()
+    };
+    for (b_ix, c_ix) in pairs {
+        markers
+            .entry(cur_range.start + c_ix)
+            .or_insert_with(|| format_inline_diff_marker(base_hunk[b_ix]));
+    }
+}
+
+fn compute_inline_diff_markers(base_text: &str, current_text: &str) -> HashMap<usize, String> {
+    let base_lines: Vec<&str> = base_text.lines().collect();
+    let cur_lines: Vec<&str> = current_text.lines().collect();
+    let mut markers = HashMap::new();
+    if base_lines.is_empty() {
+        return markers;
+    }
+
+    let mut prefix = 0usize;
+    while prefix < base_lines.len()
+        && prefix < cur_lines.len()
+        && base_lines[prefix] == cur_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (base_lines.len() - prefix)
+        && suffix < (cur_lines.len() - prefix)
+        && base_lines[base_lines.len() - 1 - suffix] == cur_lines[cur_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let base_end = base_lines.len() - suffix;
+    let cur_end = cur_lines.len() - suffix;
+    let anchors = lcs_anchors(&base_lines[prefix..base_end], &cur_lines[prefix..cur_end]);
+
+    let mut prev_b = prefix;
+    let mut prev_c = prefix;
+    for (b_off, c_off) in anchors {
+        let next_b = prefix + b_off;
+        let next_c = prefix + c_off;
+        emit_hunk_markers(
+            &base_lines[prev_b..next_b],
+            &cur_lines,
+            prev_c..next_c,
+            &mut markers,
+        );
+        prev_b = next_b + 1;
+        prev_c = next_c + 1;
+    }
+    emit_hunk_markers(
+        &base_lines[prev_b..base_end],
+        &cur_lines,
+        prev_c..cur_end,
+        &mut markers,
+    );
+
+    markers
 }

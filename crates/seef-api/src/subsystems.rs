@@ -315,6 +315,11 @@ pub struct GitStatusSummary {
 
 pub trait GitProvider: Send + Sync {
     fn status_summary(&self) -> anyhow::Result<GitStatusSummary>;
+
+    fn branch_name(&self) -> anyhow::Result<Option<String>> {
+        self.status_summary().map(|s| s.branch)
+    }
+
     fn gutter_diffs(&self, file_path: &Path, buffer_text: &str) -> anyhow::Result<Vec<GutterDiff>>;
     fn stage_path(&self, file_path: &Path) -> anyhow::Result<()>;
     fn unstage_path(&self, file_path: &Path) -> anyhow::Result<()>;

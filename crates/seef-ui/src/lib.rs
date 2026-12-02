@@ -1252,6 +1252,7 @@ mod tests {
                 cx,
             )
         });
+        small_vcx.run_until_parked();
 
         let mut saw_warning_toast = false;
         while let Ok(ev) = rx.try_recv() {
@@ -1364,14 +1365,20 @@ mod tests {
             assert!(ed.highlight_spans().is_empty());
             ed.handle_action(EditorAction::InsertText("x".into()), cx);
         });
+        cx.run_until_parked();
         let mut toast_count = 0usize;
+        let mut saw_git_toast = false;
         while let Ok(ev) = rx2.try_recv() {
-            if let CoreEvent::NotificationToast { level, .. } = ev
+            if let CoreEvent::NotificationToast { level, message } = ev
                 && level == ToastLevel::Warning
             {
+                if message.contains("Git") {
+                    saw_git_toast = true;
+                }
                 toast_count += 1;
             }
         }
+        assert!(saw_git_toast, "expected Git Warning toast from async gutter_diffs");
         assert!(
             toast_count >= 3,
             "expected Warning toasts for panicking Git & Syntax providers, got {toast_count}"
@@ -2355,5 +2362,286 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn editor_inline_diff_marker_tracks_shifted_lines_on_insert_above(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("seef_ui_shifted_diff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shifted.rs");
+        std::fs::write(&file, "header 1\nheader 2\nlet x = 2;\n").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let buf = TextBuffer::open_file_tiered(BufferId(920), &file, LineEnding::Lf).unwrap();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            EditorView::with_providers(
+                buf, config, theme, bus, commands, None, None, None, window, cx,
+            )
+        });
+
+        view.update(vcx, |ed, cx| {
+            ed.set_inline_diff_base(Some("let x = 1;\n".into()), cx);
+            assert_eq!(ed.inline_diff_marker_for_line(0), None);
+            assert_eq!(ed.inline_diff_marker_for_line(1), None);
+            assert_eq!(
+                ed.inline_diff_marker_for_line(2),
+                Some("- let x = 1;".to_string())
+            );
+
+            // Multi-line context + deletion + live edit shifting lines down
+            ed.set_inline_diff_base(
+                Some("header 1\nheader 2\ndeleted_old();\nlet x = 2;\nfooter();\n".into()),
+                cx,
+            );
+            assert_eq!(
+                ed.inline_diff_marker_for_line(2),
+                Some("- deleted_old();".to_string())
+            );
+            assert_eq!(ed.inline_diff_marker_for_line(0), None);
+
+            // Live edit at line 0 updates inline diff markers without resetting base
+            ed.set_cursor_position(Position { line: 0, col: 0 }, cx);
+            ed.handle_action(EditorAction::InsertText("// top\n".into()), cx);
+            assert_eq!(
+                ed.inline_diff_marker_for_line(3),
+                Some("- deleted_old();".to_string())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn workspace_view_async_git_refresh_stage_unstage_commit_and_cached_display_name(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use seef_api::{
+            CompletionItem, Diagnostic, DiagnosticSeverity, GitFileStatus, GitFileStatusKind,
+            GitProvider, GitStatusSummary, GutterDiff, HoverInfo, Location, LspProvider,
+        };
+
+        struct CountingAsyncGit {
+            status_summary_calls: AtomicUsize,
+            branch_name_calls: AtomicUsize,
+            file_statuses_calls: AtomicUsize,
+            statuses: Mutex<Vec<GitFileStatus>>,
+        }
+
+        impl GitProvider for CountingAsyncGit {
+            fn status_summary(&self) -> anyhow::Result<GitStatusSummary> {
+                self.status_summary_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(GitStatusSummary {
+                    branch: Some("feat/async-git".to_string()),
+                    changed_files: 1,
+                    staged_files: 0,
+                })
+            }
+            fn branch_name(&self) -> anyhow::Result<Option<String>> {
+                self.branch_name_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("feat/async-git".to_string()))
+            }
+            fn gutter_diffs(&self, _path: &Path, _text: &str) -> anyhow::Result<Vec<GutterDiff>> {
+                Ok(Vec::new())
+            }
+            fn file_statuses(&self) -> anyhow::Result<Vec<GitFileStatus>> {
+                self.file_statuses_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.statuses.lock().unwrap().clone())
+            }
+            fn stage_path(&self, file_path: &Path) -> anyhow::Result<()> {
+                let mut guard = self.statuses.lock().unwrap();
+                for s in guard.iter_mut() {
+                    if s.relative_path == file_path {
+                        s.staged = s.worktree.take();
+                    }
+                }
+                Ok(())
+            }
+            fn unstage_path(&self, file_path: &Path) -> anyhow::Result<()> {
+                let mut guard = self.statuses.lock().unwrap();
+                for s in guard.iter_mut() {
+                    if s.relative_path == file_path {
+                        s.worktree = s.staged.take();
+                    }
+                }
+                Ok(())
+            }
+            fn commit_staged(&self, message: &str) -> anyhow::Result<String> {
+                anyhow::ensure!(!message.trim().is_empty(), "empty commit message");
+                let mut guard = self.statuses.lock().unwrap();
+                let has_staged = guard.iter().any(|s| s.staged.is_some());
+                anyhow::ensure!(has_staged, "nothing staged");
+                guard.retain(|s| !(s.staged.is_some() && s.worktree.is_none()));
+                Ok("abcdef123456".to_string())
+            }
+        }
+
+        struct ErrorDiagLsp;
+        impl LspProvider for ErrorDiagLsp {
+            fn diagnostics(&self, _id: BufferId) -> Vec<Diagnostic> {
+                vec![Diagnostic {
+                    range: Position { line: 0, col: 0 }..Position { line: 0, col: 3 },
+                    severity: DiagnosticSeverity::Error,
+                    message: "err".to_string(),
+                    source: None,
+                }]
+            }
+            fn all_diagnostics(&self) -> Vec<(BufferId, Vec<Diagnostic>)> {
+                Vec::new()
+            }
+            fn notify_buffer_opened(&self, _id: BufferId, _path: PathBuf, _text: String) {}
+            fn notify_buffer_changed(&self, _id: BufferId, _rev: seef_api::Revision, _text: String) {}
+            fn notify_buffer_saved(&self, _id: BufferId, _path: PathBuf) {}
+            fn notify_buffer_closed(&self, _id: BufferId) {}
+            fn hover(&self, _id: BufferId, _pos: Position) -> anyhow::Result<Option<HoverInfo>> {
+                Ok(None)
+            }
+            fn goto_definition(&self, _id: BufferId, _pos: Position) -> anyhow::Result<Vec<Location>> {
+                Ok(Vec::new())
+            }
+            fn completions(&self, _id: BufferId, _pos: Position) -> anyhow::Result<Vec<CompletionItem>> {
+                Ok(Vec::new())
+            }
+            fn active_servers(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("seef_ui_async_git_{}", std::process::id()));
+        let dir_a = base.join("ws_alpha");
+        let dir_b = base.join("ws_beta");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("lib.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+
+        let (bus, commands, config, theme) = test_harness();
+        let ws_a: Arc<dyn WorkspaceProvider> = Arc::new(FsStubWorkspace {
+            root: dir_a.clone(),
+        });
+        let ws_factory: WorkspaceFactory =
+            Arc::new(|root| Arc::new(FsStubWorkspace { root }) as Arc<dyn WorkspaceProvider>);
+        let git_impl = Arc::new(CountingAsyncGit {
+            status_summary_calls: AtomicUsize::new(0),
+            branch_name_calls: AtomicUsize::new(0),
+            file_statuses_calls: AtomicUsize::new(0),
+            statuses: Mutex::new(vec![GitFileStatus {
+                relative_path: PathBuf::from("lib.rs"),
+                staged: None,
+                worktree: Some(GitFileStatusKind::Modified),
+            }]),
+        });
+        let git_provider: Arc<dyn GitProvider> = git_impl.clone();
+        let lsp: Arc<dyn LspProvider> = Arc::new(ErrorDiagLsp);
+
+        let buf = TextBuffer::open_file_tiered(BufferId(930), &file_a, LineEnding::Lf).unwrap();
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            let mut ws = WorkspaceView::new(
+                buf,
+                config,
+                theme,
+                Arc::clone(&bus),
+                commands,
+                None,
+                Some(ws_a),
+                Some(lsp),
+                None,
+                Some(git_provider),
+                window,
+                cx,
+            );
+            // Construction must perform ZERO synchronous git walks or status_summary calls.
+            assert_eq!(git_impl.branch_name_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(git_impl.file_statuses_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(git_impl.status_summary_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(ws.cached_git_branch(), None);
+            assert!(ws.git_statuses().is_empty());
+            ws.set_factories(Some(ws_factory), None, None);
+            ws
+        });
+
+        view.read_with(visual_cx, |ws, _| {
+            assert_eq!(ws.workspace_display_name(), "ws_alpha");
+        });
+
+        visual_cx.run_until_parked();
+
+        // After async refresh completes: branch_name + file_statuses ran once, status_summary never called.
+        assert_eq!(git_impl.branch_name_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(git_impl.file_statuses_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(git_impl.status_summary_calls.load(Ordering::SeqCst), 0);
+        view.read_with(visual_cx, |ws, _| {
+            assert_eq!(ws.cached_git_branch(), Some("feat/async-git"));
+            assert_eq!(ws.cached_git_counts(), (1, 0));
+            assert_eq!(ws.git_statuses().len(), 1);
+            let row = ws
+                .explorer_rows()
+                .iter()
+                .find(|r| r.relative_path == Path::new("lib.rs"))
+                .expect("lib.rs row");
+            assert!(row.has_error);
+        });
+
+        // WorkspaceFileChanged must preserve Explorer error badge via refresh_sidebar_with_diags.
+        bus.publish(CoreEvent::WorkspaceFileChanged {
+            path: file_a.clone(),
+        });
+        visual_cx.run_until_parked();
+        view.read_with(visual_cx, |ws, _| {
+            let row = ws
+                .explorer_rows()
+                .iter()
+                .find(|r| r.relative_path == Path::new("lib.rs"))
+                .expect("lib.rs row after watcher refresh");
+            assert!(row.has_error, "watcher refresh must preserve diagnostic badge");
+        });
+
+        // Stage, unstage, re-stage, and commit all execute asynchronously via background_executor.
+        view.update(visual_cx, |ws, cx| {
+            ws.stage_git_path(PathBuf::from("lib.rs"), cx);
+            // Must not mutate statuses synchronously on UI thread.
+            assert_eq!(ws.cached_git_counts(), (1, 0));
+        });
+        visual_cx.run_until_parked();
+        view.read_with(visual_cx, |ws, _| {
+            assert_eq!(ws.cached_git_counts(), (0, 1));
+        });
+
+        view.update(visual_cx, |ws, cx| {
+            ws.unstage_git_path(PathBuf::from("lib.rs"), cx);
+        });
+        visual_cx.run_until_parked();
+        view.read_with(visual_cx, |ws, _| {
+            assert_eq!(ws.cached_git_counts(), (1, 0));
+        });
+
+        view.update(visual_cx, |ws, cx| {
+            ws.stage_git_path(PathBuf::from("lib.rs"), cx);
+        });
+        visual_cx.run_until_parked();
+
+        view.update(visual_cx, |ws, cx| {
+            ws.set_git_commit_message("feat: async commit".to_string());
+            ws.commit_staged_changes(cx);
+        });
+        visual_cx.run_until_parked();
+        view.read_with(visual_cx, |ws, _| {
+            assert!(ws.git_commit_message().is_empty());
+            assert_eq!(ws.cached_git_counts(), (0, 0));
+            assert!(ws.git_statuses().is_empty());
+        });
+
+        // switch_workspace updates cached workspace_display_name.
+        view.update_in(visual_cx, |ws, window, cx| {
+            ws.switch_workspace(dir_b.clone(), window, cx);
+            assert_eq!(ws.workspace_display_name(), "ws_beta");
+        });
+        cx.run_until_parked();
+        assert_eq!(git_impl.status_summary_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

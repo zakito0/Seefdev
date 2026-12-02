@@ -337,6 +337,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
+    #[test]
+    fn git_service_branch_name_reads_head_without_worktree_walk() {
+        let dir = temp_git_dir();
+        let repo = gix::init(&dir).expect("init gix repo");
+        let f = dir.join("main.rs");
+        std::fs::write(&f, "fn main() {}\n").unwrap();
+
+        let bus: Arc<dyn EventBus> = Arc::new(FlumeEventBus::new());
+        let git = GitService::discover(&dir, bus).unwrap();
+
+        // Even before first commit, head_name returns the configured default branch.
+        let unborn_branch = git.branch_name().unwrap();
+        assert!(unborn_branch.is_some(), "expected unborn branch name");
+
+        git.stage_path(&f).unwrap();
+        let _oid = git.commit_staged("init").unwrap();
+        let branch = git.branch_name().unwrap();
+        let summary = git.status_summary().unwrap();
+        assert_eq!(branch, summary.branch);
+
+        // Detached HEAD returns None from head_name()
+        let head_id = repo.head_id().unwrap().detach();
+        repo.reference(
+            "HEAD",
+            head_id,
+            gix::refs::transaction::PreviousValue::Any,
+            "detach HEAD",
+        )
+        .unwrap();
+        assert_eq!(git.branch_name().unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp_git_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "seef_git_test_{}_{:?}",
