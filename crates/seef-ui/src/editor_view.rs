@@ -504,20 +504,21 @@ impl EditorView {
         if self.buffer.file_tier() != LargeFileTier::Full {
             return;
         }
-        let text = self.buffer.text_snapshot().text();
-        if let Some(syntax) = self.syntax.clone() {
-            let id = self.buffer.id();
-            let path = self.buffer.path().cloned();
-            let _ = catch_provider_panic(&self.event_bus, "Syntax", || {
-                syntax.on_buffer_edited(id, old_rev, new_rev, path.as_deref(), edits, &text);
-            });
-        }
-        if let Some(lsp) = self.lsp.clone() {
-            let id = self.buffer.id();
-            let lsp_text = text;
-            let _ = catch_provider_panic(&self.event_bus, "LSP", || {
-                lsp.notify_buffer_changed(id, new_rev, lsp_text);
-            });
+        if self.syntax.is_some() || self.lsp.is_some() {
+            let text = self.buffer.text_snapshot().text();
+            if let Some(syntax) = self.syntax.clone() {
+                let id = self.buffer.id();
+                let path = self.buffer.path().cloned();
+                let _ = catch_provider_panic(&self.event_bus, "Syntax", || {
+                    syntax.on_buffer_edited(id, old_rev, new_rev, path.as_deref(), edits, &text);
+                });
+            }
+            if let Some(lsp) = self.lsp.clone() {
+                let id = self.buffer.id();
+                let _ = catch_provider_panic(&self.event_bus, "LSP", || {
+                    lsp.notify_buffer_changed(id, new_rev, text);
+                });
+            }
         }
         self.refresh_git_diffs();
     }

@@ -12,13 +12,35 @@ const BAR_PITCH_PX: f32 = 3.0;
 const MIN_SLIDER_HEIGHT_PX: f32 = 12.0;
 const MAX_LINE_SCAN_CHARS: usize = 160;
 
+/// Computes the vertical pixel span occupied by `total_lines` micro-bars within `bounds_h`.
+pub fn content_span_height(bounds_h: f32, total_lines: usize) -> f32 {
+    if bounds_h <= 0.0 {
+        return 0.0;
+    }
+    ((total_lines.max(1) as f32) * BAR_PITCH_PX)
+        .min(bounds_h)
+        .max(1.0)
+}
+
 /// Maps a vertical click offset inside the minimap bounds to a 0-based line index.
 pub fn line_for_y_offset(y_offset: f32, height: f32, total_lines: usize) -> usize {
     if total_lines <= 1 || height <= 0.0 {
         return 0;
     }
-    let frac = (y_offset / height).clamp(0.0, 0.999_999);
+    let span_h = content_span_height(height, total_lines);
+    let frac = (y_offset / span_h).clamp(0.0, 0.999_999);
     ((frac * total_lines as f32).floor() as usize).min(total_lines - 1)
+}
+
+fn bar_horizontal_span(bounds_w: f32, indent_frac: f32, width_frac: f32) -> Option<(f32, f32)> {
+    if bounds_w <= 2.0 {
+        return None;
+    }
+    let usable_w = (bounds_w - 8.0).max(2.0);
+    let x_rel = (4.0 + indent_frac * usable_w).min((bounds_w - 3.0).max(1.0));
+    let max_bar_w = (bounds_w - 2.0 - x_rel).max(1.0);
+    let bar_w = (width_frac * usable_w).max(3.0).min(max_bar_w);
+    Some((x_rel, bar_w))
 }
 
 fn line_density_metrics(line: &str) -> Option<(f32, f32)> {
@@ -84,12 +106,7 @@ pub fn render_minimap(
 
             let max_bars = (h / BAR_PITCH_PX).floor().max(1.0) as usize;
             let draw_count = lines.len().min(max_bars);
-            let usable_w = (w - 8.0).max(4.0);
-            let span_h = if total_lines <= max_bars {
-                ((total_lines.max(1) as f32) * BAR_PITCH_PX).min(h)
-            } else {
-                h
-            };
+            let span_h = content_span_height(h, total_lines);
 
             for bar_ix in 0..draw_count {
                 let src_ix = if draw_count <= 1 {
@@ -97,10 +114,9 @@ pub fn render_minimap(
                 } else {
                     (bar_ix * (lines.len() - 1)) / (draw_count - 1)
                 };
-                if let Some((indent_frac, width_frac)) = line_density_metrics(&lines[src_ix]) {
-                    let x_rel = (4.0 + indent_frac * usable_w).min(w - 6.0);
-                    let max_bar_w = (w - 4.0 - x_rel).max(2.0);
-                    let bar_w = (width_frac * usable_w).clamp(3.0, max_bar_w);
+                if let Some((indent_frac, width_frac)) = line_density_metrics(&lines[src_ix])
+                    && let Some((x_rel, bar_w)) = bar_horizontal_span(w, indent_frac, width_frac)
+                {
                     let y_rel = (bar_ix as f32 / draw_count.max(1) as f32) * span_h;
                     if y_rel + BAR_HEIGHT_PX <= h {
                         window.paint_quad(fill(
@@ -117,10 +133,11 @@ pub fn render_minimap(
             let total = total_lines.max(1) as f32;
             let start_frac = (visible_start as f32 / total).clamp(0.0, 1.0);
             let height_frac = (visible_count.max(1) as f32 / total).clamp(0.0, 1.0);
-            let slider_y = (start_frac * h).min((h - MIN_SLIDER_HEIGHT_PX).max(0.0));
-            let slider_h = (height_frac * h)
-                .max(MIN_SLIDER_HEIGHT_PX)
-                .min((h - slider_y).max(0.0));
+            let min_slider_h = MIN_SLIDER_HEIGHT_PX.min(span_h);
+            let slider_y = (start_frac * span_h).min((span_h - min_slider_h).max(0.0));
+            let slider_h = (height_frac * span_h)
+                .max(min_slider_h)
+                .min((span_h - slider_y).max(0.0));
 
             let slider_bounds = Bounds::new(
                 point(bounds.origin.x + px(1.0), bounds.origin.y + px(slider_y)),
@@ -164,10 +181,28 @@ mod tests {
     }
 
     #[test]
+    fn line_for_y_offset_aligns_short_file_inside_tall_viewport() {
+        // 50 lines * 3.0 px pitch = 150.0 px span inside 600.0 px viewport.
+        assert_eq!(line_for_y_offset(120.0, 600.0, 50), 40);
+        // Clicks below the 150.0 px content span jump to the last line.
+        assert_eq!(line_for_y_offset(450.0, 600.0, 50), 49);
+    }
+
+    #[test]
     fn line_density_metrics_skips_blank_and_caps_long_lines() {
         assert_eq!(line_density_metrics("   \t  "), None);
         let (indent, width) = line_density_metrics("    let x = 42;").unwrap();
         assert!(indent > 0.0);
         assert!(width > 0.0);
+    }
+
+    #[test]
+    fn bar_horizontal_span_handles_narrow_bounds_without_panic() {
+        assert_eq!(bar_horizontal_span(2.0, 0.1, 0.5), None);
+        let (x, w) = bar_horizontal_span(4.0, 0.25, 0.5).expect("narrow bar clamps safely");
+        assert!(x >= 1.0 && w >= 1.0 && x + w <= 4.0);
+        let (nx, nw) = bar_horizontal_span(64.0, 0.0, 0.01).expect("normal bar");
+        assert_eq!(nx, 4.0);
+        assert!(nw >= 3.0 && nx + nw <= 62.0);
     }
 }
