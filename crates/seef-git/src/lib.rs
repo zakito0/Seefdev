@@ -6,10 +6,12 @@ pub use repo::GitService;
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use seef_api::{CoreEvent, EventBus, FlumeEventBus, GitProvider, GutterDiffKind};
+    use seef_api::{
+        CoreEvent, EventBus, FlumeEventBus, GitFileStatusKind, GitProvider, GutterDiffKind,
+    };
 
     use super::*;
 
@@ -152,6 +154,142 @@ mod tests {
         assert!(git.gutter_diffs(&file, "clean\n").unwrap().is_empty());
         git.stage_path(&file).unwrap();
         git.unstage_path(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_rust_file_statuses_stage_unstage_and_commit_roundtrip() {
+        let dir = temp_git_dir();
+        let _repo = gix::init(&dir).expect("init gix repo");
+        let f1 = dir.join("alpha.rs");
+        std::fs::write(&f1, "fn a() {}\n").unwrap();
+
+        let bus: Arc<dyn EventBus> = Arc::new(FlumeEventBus::new());
+        let git = GitService::discover(&dir, Arc::clone(&bus)).unwrap();
+
+        assert!(git.commit_staged("   ").is_err(), "empty commit message must fail");
+        assert!(git.commit_staged("nothing staged yet").is_err(), "empty index commit must fail");
+
+        let st0 = git.file_statuses().unwrap();
+        assert!(
+            st0.iter()
+                .any(|s| s.relative_path == Path::new("alpha.rs") && s.worktree == Some(GitFileStatusKind::Untracked)),
+            "expected untracked alpha.rs, got {st0:?}"
+        );
+
+        git.stage_path(&f1).unwrap();
+        let st1 = git.file_statuses().unwrap();
+        assert!(
+            st1.iter()
+                .any(|s| s.relative_path == Path::new("alpha.rs") && s.staged == Some(GitFileStatusKind::Added)),
+            "expected staged Added alpha.rs, got {st1:?}"
+        );
+
+        // Unstage newly added file -> reverts back to Untracked
+        git.unstage_path(&f1).unwrap();
+        let st_unstaged_new = git.file_statuses().unwrap();
+        assert!(
+            st_unstaged_new.iter().any(|s| {
+                s.relative_path == Path::new("alpha.rs")
+                    && s.staged.is_none()
+                    && s.worktree == Some(GitFileStatusKind::Untracked)
+            }),
+            "expected alpha.rs back to untracked after unstage, got {st_unstaged_new:?}"
+        );
+
+        // Re-stage and also add a nested file
+        let nested = dir.join("src/mod_a/file.rs");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, "pub fn nested() {}\n").unwrap();
+
+        git.stage_path(&f1).unwrap();
+        git.stage_path(&nested).unwrap();
+
+        let summary_staged = git.status_summary().unwrap();
+        assert_eq!(summary_staged.staged_files, 2, "expected 2 staged files: {summary_staged:?}");
+
+        let oid = git.commit_staged("feat: add alpha and nested").unwrap();
+        assert!(oid.len() >= 7, "expected short hex oid, got {oid}");
+        assert_eq!(git.head_file_text(&f1).unwrap().as_deref(), Some("fn a() {}\n"));
+        assert_eq!(
+            git.head_file_text(&nested).unwrap().as_deref(),
+            Some("pub fn nested() {}\n")
+        );
+        assert!(git.commit_staged("no changes").is_err(), "commit with clean tree must fail");
+
+        // Modify alpha.rs in worktree, stage it, then unstage back to HEAD while keeping worktree edit
+        std::fs::write(&f1, "fn a() { let x = 1; }\n").unwrap();
+        let st2 = git.file_statuses().unwrap();
+        assert!(
+            st2.iter().any(|s| {
+                s.relative_path == Path::new("alpha.rs")
+                    && s.staged.is_none()
+                    && s.worktree == Some(GitFileStatusKind::Modified)
+            }),
+            "expected worktree Modified alpha.rs, got {st2:?}"
+        );
+
+        git.stage_path(&f1).unwrap();
+        let st_mod_staged = git.file_statuses().unwrap();
+        assert!(
+            st_mod_staged.iter().any(|s| {
+                s.relative_path == Path::new("alpha.rs")
+                    && s.staged == Some(GitFileStatusKind::Modified)
+                    && s.worktree.is_none()
+            }),
+            "expected staged Modified alpha.rs, got {st_mod_staged:?}"
+        );
+
+        git.unstage_path(&f1).unwrap();
+        let st_mod_unstaged = git.file_statuses().unwrap();
+        assert!(
+            st_mod_unstaged.iter().any(|s| {
+                s.relative_path == Path::new("alpha.rs")
+                    && s.staged.is_none()
+                    && s.worktree == Some(GitFileStatusKind::Modified)
+            }),
+            "expected alpha.rs unstaged back to worktree Modified, got {st_mod_unstaged:?}"
+        );
+
+        // Delete tracked nested file -> worktree Deleted -> stage deletion -> staged Deleted -> commit
+        std::fs::remove_file(&nested).unwrap();
+        let st_del_wt = git.file_statuses().unwrap();
+        assert!(
+            st_del_wt.iter().any(|s| {
+                s.relative_path == Path::new("src/mod_a/file.rs")
+                    && s.worktree == Some(GitFileStatusKind::Deleted)
+            }),
+            "expected worktree Deleted nested file, got {st_del_wt:?}"
+        );
+
+        git.stage_path(&nested).unwrap();
+        let st_del_staged = git.file_statuses().unwrap();
+        assert!(
+            st_del_staged.iter().any(|s| {
+                s.relative_path == Path::new("src/mod_a/file.rs")
+                    && s.staged == Some(GitFileStatusKind::Deleted)
+            }),
+            "expected staged Deleted nested file, got {st_del_staged:?}"
+        );
+
+        // Unstage deletion -> restores index from HEAD, worktree remains Deleted
+        git.unstage_path(&nested).unwrap();
+        let st_del_unstaged = git.file_statuses().unwrap();
+        assert!(
+            st_del_unstaged.iter().any(|s| {
+                s.relative_path == Path::new("src/mod_a/file.rs")
+                    && s.staged.is_none()
+                    && s.worktree == Some(GitFileStatusKind::Deleted)
+            }),
+            "expected nested file back to worktree Deleted after unstage, got {st_del_unstaged:?}"
+        );
+
+        // Re-stage deletion and commit
+        git.stage_path(&nested).unwrap();
+        let oid2 = git.commit_staged("chore: remove nested file").unwrap();
+        assert!(oid2.len() >= 7);
+        assert_eq!(git.head_file_text(&nested).unwrap(), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
