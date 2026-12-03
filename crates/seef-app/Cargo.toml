@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gui-gpui", "syntax", "workspace", "lsp", "terminal", "git", "plugins"]
+default = ["gui-gpui", "syntax", "workspace", "lsp", "terminal", "git", "plugins", "lang-packs"]
 minimal = ["gui-gpui", "syntax", "workspace"]
 gui-gpui = ["dep:seef-ui"]
 syntax = ["dep:seef-syntax"]
@@ -14,6 +14,7 @@ lsp = ["dep:seef-lsp"]
 terminal = ["dep:seef-term"]
 git = ["dep:seef-git"]
 plugins = ["dep:seef-plugins"]
+lang-packs = ["dep:seef-packs", "seef-syntax?/wasm-grammars"]
 
 [dependencies]
 seef-api.workspace = true
@@ -25,6 +26,7 @@ seef-lsp = { workspace = true, optional = true }
 seef-term = { workspace = true, optional = true }
 seef-git = { workspace = true, optional = true }
 seef-plugins = { workspace = true, optional = true }
+seef-packs = { workspace = true, optional = true }
 tokio.workspace = true
 rayon.workspace = true
 tracing.workspace = true

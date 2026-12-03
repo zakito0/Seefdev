@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Context;
 use seef_api::{
     BufferId, CommandHandler, CommandRegistry, Config, CoreEvent, EventBus, FlumeEventBus,
-    GitProvider, LspProvider, PluginHost, SyntaxProvider, TerminalProvider, Theme,
-    WorkspaceProvider, platform,
+    GitProvider, LanguagePackProvider, LspProvider, PluginHost, SyntaxProvider, TerminalProvider,
+    Theme, ToastLevel, WorkspaceProvider, platform,
 };
 use seef_core::{BufferStore, TextBuffer};
 
@@ -35,6 +35,91 @@ impl CommandHandler for BuiltinCommandHandler {
     fn execute(&self, args: serde_json::Value) -> anyhow::Result<()> {
         let count = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::debug!(command = self.id, invocation = count, %args, "dispatched builtin command");
+        Ok(())
+    }
+}
+
+struct RefreshRegistryCommandHandler {
+    language_packs: Option<Arc<dyn LanguagePackProvider>>,
+    io_handle: tokio::runtime::Handle,
+    event_bus: Arc<dyn EventBus>,
+}
+
+impl CommandHandler for RefreshRegistryCommandHandler {
+    fn id(&self) -> &'static str {
+        "extensions.refresh_registry"
+    }
+
+    fn execute(&self, _args: serde_json::Value) -> anyhow::Result<()> {
+        let Some(provider) = self.language_packs.clone() else {
+            tracing::debug!("extensions.refresh_registry invoked without lang-packs enabled");
+            return Ok(());
+        };
+        let event_bus = Arc::clone(&self.event_bus);
+        self.io_handle
+            .spawn_blocking(move || match provider.refresh_registry() {
+                Ok(count) => {
+                    tracing::info!(packages = count, "Refreshed Mason registry");
+                    event_bus.publish(CoreEvent::NotificationToast {
+                        level: ToastLevel::Info,
+                        message: format!("Refreshed language pack registry ({count} packages)"),
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to refresh Mason registry");
+                    event_bus.publish(CoreEvent::NotificationToast {
+                        level: ToastLevel::Warning,
+                        message: format!("Registry refresh failed: {err}"),
+                    });
+                }
+            });
+        Ok(())
+    }
+}
+
+struct InstallPackCommandHandler {
+    language_packs: Option<Arc<dyn LanguagePackProvider>>,
+    io_handle: tokio::runtime::Handle,
+    event_bus: Arc<dyn EventBus>,
+}
+
+impl CommandHandler for InstallPackCommandHandler {
+    fn id(&self) -> &'static str {
+        "extensions.install_pack"
+    }
+
+    fn execute(&self, args: serde_json::Value) -> anyhow::Result<()> {
+        let pack_id = args
+            .get("pack_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(pack_id) = pack_id else {
+            if args.is_null() {
+                tracing::debug!("extensions.install_pack invoked without pack_id");
+                return Ok(());
+            }
+            anyhow::bail!("missing non-empty 'pack_id' argument for extensions.install_pack");
+        };
+
+        let Some(provider) = self.language_packs.clone() else {
+            tracing::debug!(%pack_id, "extensions.install_pack invoked without lang-packs enabled");
+            return Ok(());
+        };
+
+        let event_bus = Arc::clone(&self.event_bus);
+        self.io_handle.spawn_blocking(move || {
+            if let Err(err) = provider.install_pack(&pack_id) {
+                tracing::warn!(pack_id = %pack_id, error = %err, "Failed to install language pack");
+                event_bus.publish(CoreEvent::NotificationToast {
+                    level: ToastLevel::Error,
+                    message: format!("Failed to install language pack '{pack_id}': {err}"),
+                });
+            }
+        });
         Ok(())
     }
 }
@@ -80,6 +165,7 @@ pub struct AppContextBundle {
     pub terminal: Option<Arc<dyn TerminalProvider>>,
     pub git: Option<Arc<dyn GitProvider>>,
     pub plugins: Option<Arc<dyn PluginHost>>,
+    pub language_packs: Option<Arc<dyn LanguagePackProvider>>,
 }
 
 pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
@@ -104,6 +190,7 @@ pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
         "view.toggle_minimap",
         "explorer.compact_folders",
         "git.commit",
+        "extensions.open",
     ] {
         commands.register(Arc::new(BuiltinCommandHandler::new(cmd_id)));
     }
@@ -195,6 +282,70 @@ pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
     #[cfg(not(feature = "plugins"))]
     let plugins: Option<Arc<dyn PluginHost>> = None;
 
+    // Lazy-first: LanguagePackManager reads local manifests/cache ONLY — zero network, zero .wasm load, zero child processes.
+    #[cfg(feature = "lang-packs")]
+    let language_packs: Option<Arc<dyn LanguagePackProvider>> = {
+        let local_data =
+            platform::data_local_dir().unwrap_or_else(|| std::env::temp_dir().join("seef"));
+        let data_dir = local_data.join("languages");
+        let mason_bin_dir = local_data.join("mason").join("bin");
+        let cache_dir = platform::cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("seef-cache"))
+            .join("mason");
+
+        let manager = Arc::new(seef_packs::LanguagePackManager::new_lazy(
+            data_dir,
+            mason_bin_dir,
+            cache_dir,
+            config.language_packs.clone(),
+            runtime.io_runtime.handle().clone(),
+            Arc::clone(&event_bus),
+        ));
+
+        let syntax_cb = syntax.clone();
+        let lsp_cb = lsp.clone();
+        let on_activated: seef_packs::PackActivatedCallback =
+            Arc::new(move |lang_reg, lsp_reg, bin_dir| {
+                if let (Some(reg), Some(syntax_provider)) = (lang_reg, &syntax_cb)
+                    && let Err(err) = syntax_provider.register_dynamic_language(reg)
+                {
+                    tracing::warn!(error = %err, "Failed to register dynamic syntax language");
+                }
+                if let (Some(spec), Some(lsp_provider)) = (lsp_reg, &lsp_cb) {
+                    lsp_provider.add_executable_search_dir(bin_dir);
+                    lsp_provider.register_server_spec(spec);
+                }
+            });
+
+        let syntax_rm = syntax.clone();
+        let lsp_rm = lsp.clone();
+        let on_removed: seef_packs::PackRemovedCallback = Arc::new(move |pack_id| {
+            if let Some(syntax_provider) = &syntax_rm {
+                syntax_provider.unregister_dynamic_language(pack_id);
+            }
+            if let Some(lsp_provider) = &lsp_rm {
+                lsp_provider.unregister_server_spec(pack_id);
+            }
+        });
+
+        manager.set_callbacks(on_activated, on_removed);
+        manager.activate_installed_packs();
+        Some(manager as Arc<dyn LanguagePackProvider>)
+    };
+    #[cfg(not(feature = "lang-packs"))]
+    let language_packs: Option<Arc<dyn LanguagePackProvider>> = None;
+
+    commands.register(Arc::new(RefreshRegistryCommandHandler {
+        language_packs: language_packs.clone(),
+        io_handle: runtime.io_runtime.handle().clone(),
+        event_bus: Arc::clone(&event_bus),
+    }));
+    commands.register(Arc::new(InstallPackCommandHandler {
+        language_packs: language_packs.clone(),
+        io_handle: runtime.io_runtime.handle().clone(),
+        event_bus: Arc::clone(&event_bus),
+    }));
+
     let default_le = config
         .editor
         .default_line_ending
@@ -241,6 +392,7 @@ pub fn build_app_context(args: CliArgs) -> anyhow::Result<AppContextBundle> {
         terminal,
         git,
         plugins,
+        language_packs,
     })
 }
 
@@ -335,6 +487,7 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
             lsp: bundle.lsp,
             terminal: bundle.terminal,
             git: bundle.git,
+            language_packs: bundle.language_packs,
             session_store,
             workspace_factory,
             git_factory,
@@ -469,5 +622,31 @@ mod tests {
             assert!(bundle.commands.has_command(cmd), "missing command {cmd}");
         }
         assert!(bundle.initial_buffer.text_snapshot().len_bytes() > 0);
+    }
+
+    #[test]
+    fn smoke_check_initializes_language_packs_lazily_without_network() {
+        let bundle = build_app_context(CliArgs::default()).unwrap();
+        let cmds = bundle.commands.list_commands();
+        assert!(cmds.contains(&"extensions.open"));
+        assert!(cmds.contains(&"extensions.refresh_registry"));
+        assert!(cmds.contains(&"extensions.install_pack"));
+
+        #[cfg(feature = "lang-packs")]
+        {
+            let provider = bundle
+                .language_packs
+                .as_ref()
+                .expect("language_packs should be initialized when lang-packs feature is enabled");
+            let packs = provider.list_packs();
+            assert!(
+                packs.iter().any(|p| p.id == "rust" && p.state == seef_api::PackInstallState::Builtin),
+                "expected builtin rust pack in {packs:?}"
+            );
+            assert!(
+                packs.iter().any(|p| p.id == "go"),
+                "expected curated go starter pack in {packs:?}"
+            );
+        }
     }
 }
