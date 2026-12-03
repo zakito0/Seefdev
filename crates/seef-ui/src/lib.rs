@@ -1,5 +1,6 @@
 pub mod editor_view;
 pub mod explorer;
+pub mod extensions_panel;
 pub mod git_panel;
 pub mod icons;
 pub mod input;
@@ -18,8 +19,8 @@ use gpui::{
     size,
 };
 use seef_api::{
-    BufferId, CommandRegistry, Config, EventBus, GitProvider, LspProvider, Renderer, SessionStore,
-    SyntaxProvider, TerminalProvider, Theme, WorkspaceProvider,
+    BufferId, CommandRegistry, Config, EventBus, GitProvider, LanguagePackProvider, LspProvider,
+    Renderer, SessionStore, SyntaxProvider, TerminalProvider, Theme, WorkspaceProvider,
 };
 use seef_core::TextBuffer;
 
@@ -74,6 +75,7 @@ pub struct UiLaunchConfig {
     pub lsp: Option<Arc<dyn LspProvider>>,
     pub terminal: Option<Arc<dyn TerminalProvider>>,
     pub git: Option<Arc<dyn GitProvider>>,
+    pub language_packs: Option<Arc<dyn LanguagePackProvider>>,
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub workspace_factory: Option<WorkspaceFactory>,
     pub git_factory: Option<GitFactory>,
@@ -138,6 +140,9 @@ pub fn launch_gui(launch: UiLaunchConfig) -> anyhow::Result<()> {
                     );
                     if let Some(store) = launch.session_store {
                         view.attach_session_store(store, window, cx);
+                    }
+                    if let Some(lp) = launch.language_packs {
+                        view.attach_language_packs(lp, cx);
                     }
                     view
                 })

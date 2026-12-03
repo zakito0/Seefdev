@@ -15,9 +15,10 @@ use gpui::{
 };
 use seef_api::{
     BufferId, CommandRegistry, Config, CoreEvent, Diagnostic, DiagnosticSeverity, EventBus,
-    FileEntry, GitFileStatus, GitProvider, LargeFileTier, LineEnding, LspProvider,
-    PaneLayoutSnapshot, Position, SearchMatch, SessionStore, SyntaxProvider, TerminalProvider,
-    Theme, ToastLevel, WorkspaceProvider, WorkspaceSessionState, platform,
+    FileEntry, GitFileStatus, GitProvider, LanguagePackInfo, LanguagePackProvider, LargeFileTier,
+    LineEnding, LspProvider, PackInstallState, PaneLayoutSnapshot, Position, SearchMatch,
+    SessionStore, SyntaxProvider, TerminalProvider, Theme, ToastLevel, WorkspaceProvider,
+    WorkspaceSessionState, platform,
 };
 use seef_core::TextBuffer;
 
@@ -25,6 +26,7 @@ use crate::editor_view::EditorView;
 use crate::explorer::{
     ExplorerContextAction, ExplorerRow, ExplorerState, ExplorerViewMode, render_explorer_row,
 };
+use crate::extensions_panel::{ExtensionsFilterTab, ExtensionsPanelState, render_extension_row};
 use crate::git_panel::{GitPanelState, render_git_status_row};
 use crate::icons::{IconName, render_icon};
 use crate::input::{
@@ -192,6 +194,8 @@ pub struct WorkspaceView {
     git_commit_in_flight: bool,
     workspace_display_name: String,
     outline_panel: OutlinePanelState,
+    extensions_panel: ExtensionsPanelState,
+    extensions_search_focused: bool,
     active_menu: TopMenu,
     tab_overflow_pane: Option<PaneId>,
     tab_context_menu: Option<TabContextMenuState>,
@@ -230,6 +234,7 @@ pub struct WorkspaceView {
     lsp: Option<Arc<dyn LspProvider>>,
     terminal: Option<Arc<dyn TerminalProvider>>,
     git: Option<Arc<dyn GitProvider>>,
+    language_packs: Option<Arc<dyn LanguagePackProvider>>,
     session_store: Option<Arc<dyn SessionStore>>,
     workspace_factory: Option<WorkspaceFactory>,
     git_factory: Option<GitFactory>,
@@ -238,6 +243,7 @@ pub struct WorkspaceView {
     focus_handle: FocusHandle,
     sidebar_scroll: UniformListScrollHandle,
     search_sidebar_scroll: UniformListScrollHandle,
+    extensions_scroll: UniformListScrollHandle,
     right_scroll: UniformListScrollHandle,
     bottom_scroll: UniformListScrollHandle,
     overlay_scroll: UniformListScrollHandle,
@@ -336,9 +342,95 @@ impl WorkspaceView {
                         view.append_output_log(format!("[cmd] {name}"));
                         cx.notify();
                     }
-                    CoreEvent::BufferOpened { .. }
-                    | CoreEvent::BufferClosed { .. }
-                    | CoreEvent::LanguagePackStatusChanged { .. } => {}
+                    CoreEvent::LanguagePackStatusChanged {
+                        pack_id,
+                        state,
+                        message,
+                    } => {
+                        view.extensions_panel
+                            .apply_status_update(&pack_id, state, message);
+                        if matches!(
+                            state,
+                            PackInstallState::Installed | PackInstallState::Available
+                        ) && let Some(provider) = &view.language_packs
+                        {
+                            view.extensions_panel
+                                .set_packs(provider.list_packs(), provider.is_offline_mode());
+                        }
+                        if state == PackInstallState::Installed {
+                            let extensions: Vec<String> = view
+                                .extensions_panel
+                                .packs
+                                .iter()
+                                .find(|p| p.id == pack_id)
+                                .map(|p| {
+                                    p.extensions
+                                        .iter()
+                                        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            let active_entity_id = view.active_editor().map(|e| e.entity_id());
+                            let mut active_matched = false;
+                            let mut lsp_buffers_to_notify: Vec<(BufferId, PathBuf, String)> =
+                                Vec::new();
+
+                            for (_, _, editor) in view.pane_tree.all_editors() {
+                                let matches_pack = {
+                                    let ed = editor.read(cx);
+                                    let buf = ed.buffer();
+                                    buf.file_tier() == LargeFileTier::Full
+                                        && buf
+                                            .path()
+                                            .and_then(|p| p.extension())
+                                            .and_then(|ext| ext.to_str())
+                                            .is_some_and(|ext| {
+                                                let lower = ext.to_ascii_lowercase();
+                                                extensions.iter().any(|e| e == &lower)
+                                            })
+                                };
+                                if matches_pack {
+                                    editor.update(cx, |_ed, cx| cx.notify());
+                                    if Some(editor.entity_id()) == active_entity_id {
+                                        active_matched = true;
+                                    }
+                                    if view.lsp.is_some() {
+                                        let ed = editor.read(cx);
+                                        let buf = ed.buffer();
+                                        if let Some(path) = buf.path().cloned() {
+                                            let text = buf.text_snapshot().text();
+                                            lsp_buffers_to_notify.push((buf.id(), path, text));
+                                        }
+                                    }
+                                }
+                            }
+
+                            if active_matched {
+                                view.refresh_outline(cx);
+                            }
+
+                            if let Some(lsp) = view.lsp.clone()
+                                && !lsp_buffers_to_notify.is_empty()
+                            {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        for (id, path, text) in lsp_buffers_to_notify {
+                                            let _ = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    lsp.notify_buffer_opened(id, path, text);
+                                                }),
+                                            );
+                                        }
+                                    })
+                                    .detach();
+                            }
+
+                            view.rebuild_explorer_rows(cx);
+                        }
+                        cx.notify();
+                    }
+                    CoreEvent::BufferOpened { .. } | CoreEvent::BufferClosed { .. } => {}
                 });
                 if is_ok.is_err() {
                     break;
@@ -363,6 +455,8 @@ impl WorkspaceView {
             git_commit_in_flight: false,
             workspace_display_name,
             outline_panel: OutlinePanelState::new(),
+            extensions_panel: ExtensionsPanelState::new(),
+            extensions_search_focused: false,
             active_menu: TopMenu::None,
             tab_overflow_pane: None,
             tab_context_menu: None,
@@ -405,6 +499,7 @@ impl WorkspaceView {
             lsp,
             terminal,
             git,
+            language_packs: None,
             session_store: None,
             workspace_factory: None,
             git_factory: None,
@@ -413,6 +508,7 @@ impl WorkspaceView {
             focus_handle,
             sidebar_scroll: UniformListScrollHandle::new(),
             search_sidebar_scroll: UniformListScrollHandle::new(),
+            extensions_scroll: UniformListScrollHandle::new(),
             right_scroll: UniformListScrollHandle::new(),
             bottom_scroll: UniformListScrollHandle::new(),
             overlay_scroll: UniformListScrollHandle::new(),
@@ -461,6 +557,224 @@ impl WorkspaceView {
             self.recent_workspaces = store.recent_workspaces();
         }
         cx.notify();
+    }
+
+    pub fn attach_language_packs(
+        &mut self,
+        provider: Arc<dyn LanguagePackProvider>,
+        cx: &mut Context<Self>,
+    ) {
+        self.extensions_panel
+            .set_packs(provider.list_packs(), provider.is_offline_mode());
+        self.language_packs = Some(provider);
+
+        let open_paths: Vec<PathBuf> = self
+            .pane_tree
+            .all_editors()
+            .into_iter()
+            .filter_map(|(_, _, editor)| {
+                let ed = editor.read(cx);
+                let buf = ed.buffer();
+                if buf.file_tier() == LargeFileTier::Full {
+                    buf.path().cloned()
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for path in open_paths {
+            self.trigger_auto_install_for_path(&path, LargeFileTier::Full, cx);
+        }
+        cx.notify();
+    }
+
+    fn trigger_auto_install_for_path(
+        &self,
+        path: &Path,
+        tier: LargeFileTier,
+        cx: &Context<Self>,
+    ) {
+        if tier != LargeFileTier::Full {
+            return;
+        }
+        let Some(provider) = self.language_packs.clone() else {
+            return;
+        };
+        let path = path.to_path_buf();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.ensure_pack_for_path(&path)
+                }));
+            })
+            .detach();
+    }
+
+    fn refresh_extensions_registry(&mut self, cx: &mut Context<Self>) {
+        if self.extensions_panel.refreshing {
+            return;
+        }
+        let Some(provider) = self.language_packs.clone() else {
+            return;
+        };
+        if provider.is_offline_mode() {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Offline mode enabled — registry refresh skipped".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.extensions_panel.refreshing = true;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let provider_bg = Arc::clone(&provider);
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { provider_bg.refresh_registry() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.extensions_panel.refreshing = false;
+                view.extensions_panel
+                    .set_packs(provider.list_packs(), provider.is_offline_mode());
+                match res {
+                    Ok(count) => {
+                        view.push_toast(
+                            ToastLevel::Info,
+                            format!("Refreshed language pack registry ({count} packages)"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.push_toast(
+                            ToastLevel::Warning,
+                            format!("Registry refresh failed: {err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_pack_install(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        let Some(provider) = self.language_packs.clone() else {
+            return;
+        };
+        if provider.is_offline_mode() {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Offline mode enabled — cannot install language pack".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.extensions_panel.apply_status_update(
+            &pack_id,
+            PackInstallState::Installing,
+            Some("Installing...".to_string()),
+        );
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let provider_bg = Arc::clone(&provider);
+        let id_bg = pack_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg.spawn(async move { provider_bg.install_pack(&id_bg) }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.extensions_panel
+                    .set_packs(provider.list_packs(), provider.is_offline_mode());
+                if let Err(err) = res {
+                    view.push_toast(
+                        ToastLevel::Error,
+                        format!("Install {pack_id} failed: {err}"),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_pack_update(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        let Some(provider) = self.language_packs.clone() else {
+            return;
+        };
+        if provider.is_offline_mode() {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Offline mode enabled — cannot update language pack".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.extensions_panel.apply_status_update(
+            &pack_id,
+            PackInstallState::Installing,
+            Some("Updating...".to_string()),
+        );
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let provider_bg = Arc::clone(&provider);
+        let id_bg = pack_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg.spawn(async move { provider_bg.update_pack(&id_bg) }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.extensions_panel
+                    .set_packs(provider.list_packs(), provider.is_offline_mode());
+                if let Err(err) = res {
+                    view.push_toast(
+                        ToastLevel::Error,
+                        format!("Update {pack_id} failed: {err}"),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_pack_uninstall(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        let Some(provider) = self.language_packs.clone() else {
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        let provider_bg = Arc::clone(&provider);
+        let id_bg = pack_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { provider_bg.uninstall_pack(&id_bg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.extensions_panel
+                    .set_packs(provider.list_packs(), provider.is_offline_mode());
+                match res {
+                    Ok(()) => {
+                        view.push_toast(
+                            ToastLevel::Info,
+                            format!("Uninstalled {pack_id} language pack"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.push_toast(
+                            ToastLevel::Error,
+                            format!("Uninstall {pack_id} failed: {err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn active_editor(&self) -> Option<&Entity<EditorView>> {
@@ -639,6 +953,7 @@ impl WorkspaceView {
             self.terminal_focused = false;
             self.sidebar_search_focused = false;
             self.git_commit_focused = false;
+            self.extensions_search_focused = false;
             self.refocus_editor_or_root(window, cx);
         } else if self.dock.bottom_visible && self.dock.bottom_tab == BottomDockTab::Terminal {
             self.ensure_terminal_started(cx);
@@ -655,6 +970,11 @@ impl WorkspaceView {
             self.dock.left_tab = tab;
             if tab == LeftSidebarTab::SourceControl {
                 self.refresh_git_state_async(cx);
+            } else if tab == LeftSidebarTab::Extensions
+                && let Some(provider) = &self.language_packs
+            {
+                self.extensions_panel
+                    .set_packs(provider.list_packs(), provider.is_offline_mode());
             }
         }
         self.save_current_session(cx);
@@ -1005,6 +1325,23 @@ impl WorkspaceView {
         if self.dock.bottom_visible && self.dock.bottom_tab == BottomDockTab::Terminal {
             self.ensure_terminal_started(cx);
         }
+        let restored_paths: Vec<PathBuf> = self
+            .pane_tree
+            .all_editors()
+            .into_iter()
+            .filter_map(|(_, _, editor)| {
+                let ed = editor.read(cx);
+                let buf = ed.buffer();
+                if buf.file_tier() == LargeFileTier::Full {
+                    buf.path().cloned()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for path in restored_paths {
+            self.trigger_auto_install_for_path(&path, LargeFileTier::Full, cx);
+        }
         self.refresh_outline(cx);
         self.rebuild_explorer_rows(cx);
     }
@@ -1088,7 +1425,9 @@ impl WorkspaceView {
         }
 
         let editor = self.build_editor_for_path(&path, window, cx)?;
+        let tier = editor.read(cx).file_tier();
         self.pane_tree.open_in_pane(active_pane, editor, as_preview);
+        self.trigger_auto_install_for_path(&path, tier, cx);
         self.terminal_focused = false;
         self.status_notice = Some(format!("Opened {}", path.display()));
         self.refresh_outline(cx);
@@ -1586,6 +1925,7 @@ impl WorkspaceView {
         self.terminal_focused = false;
         self.sidebar_search_focused = false;
         self.git_commit_focused = false;
+        self.extensions_search_focused = false;
         self.refresh_overlay_results(cx);
         cx.notify();
     }
@@ -1705,6 +2045,16 @@ impl WorkspaceView {
                     EditorAction::DispatchCommand(id) => {
                         if id == "git.commit" {
                             self.commit_staged_changes(cx);
+                        } else if id == "extensions.open" {
+                            self.dock.left_visible = true;
+                            self.dock.left_tab = LeftSidebarTab::Extensions;
+                            if let Some(provider) = &self.language_packs {
+                                self.extensions_panel
+                                    .set_packs(provider.list_packs(), provider.is_offline_mode());
+                            }
+                            self.save_current_session(cx);
+                        } else if id == "extensions.refresh_registry" {
+                            self.refresh_extensions_registry(cx);
                         } else {
                             let _ = self.commands.dispatch_default(&id);
                         }
@@ -2268,6 +2618,35 @@ impl WorkspaceView {
         cx.stop_propagation();
     }
 
+    fn handle_extensions_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.extensions_search_focused = false;
+                self.refocus_editor_or_root(window, cx);
+                cx.notify();
+            }
+            "enter" => {
+                cx.notify();
+            }
+            "backspace" => {
+                self.extensions_panel.search_query.pop();
+                cx.notify();
+            }
+            _ => {
+                if let Some(ch) = extract_printable_char(&event.keystroke) {
+                    self.extensions_panel.search_query.push_str(&ch);
+                    cx.notify();
+                }
+            }
+        }
+        cx.stop_propagation();
+    }
+
     fn handle_terminal_key(
         &mut self,
         event: &KeyDownEvent,
@@ -2416,6 +2795,14 @@ impl WorkspaceView {
             && self.git_commit_focused
         {
             self.handle_git_commit_key(event, window, cx);
+            return;
+        }
+
+        if self.dock.left_visible
+            && self.dock.left_tab == LeftSidebarTab::Extensions
+            && self.extensions_search_focused
+        {
+            self.handle_extensions_search_key(event, window, cx);
             return;
         }
 
@@ -2881,10 +3268,7 @@ impl WorkspaceView {
                 "RUN & DEBUG",
                 "Debugger integration (DAP) is scheduled for Phase C.",
             ),
-            LeftSidebarTab::Extensions => self.render_placeholder_panel(
-                "EXTENSIONS",
-                "WASM Plugin marketplace UI is scheduled for Phase B.",
-            ),
+            LeftSidebarTab::Extensions => self.render_extensions_sidebar(cx),
         };
 
         let panel = div()
@@ -3533,6 +3917,7 @@ impl WorkspaceView {
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.sidebar_search_focused = true;
                         this.git_commit_focused = false;
+                        this.extensions_search_focused = false;
                         this.terminal_focused = false;
                         window.focus(&this.focus_handle);
                         cx.notify();
@@ -3722,6 +4107,7 @@ impl WorkspaceView {
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.git_commit_focused = true;
                         this.sidebar_search_focused = false;
+                        this.extensions_search_focused = false;
                         this.terminal_focused = false;
                         window.focus(&this.focus_handle);
                         cx.notify();
@@ -3862,6 +4248,356 @@ impl WorkspaceView {
             .child(header)
             .child(commit_box)
             .child(list)
+            .into_any_element()
+    }
+
+    fn render_extensions_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bg = to_gpui_rgba(self.theme.colors.background);
+        let fg = to_gpui_rgba(self.theme.colors.foreground);
+        let sidebar_bg = to_gpui_rgba(self.theme.colors.gutter_background);
+        let active_line_bg = to_gpui_rgba(self.theme.colors.active_line);
+        let muted_fg = to_gpui_rgba(self.theme.colors.gutter_foreground);
+        let border_color = to_gpui_rgba(self.theme.colors.border);
+        let accent = to_gpui_rgba(self.theme.colors.accent);
+        let error_color = to_gpui_rgba(seef_api::ColorToken::rgb(0xF3, 0x8B, 0xA8));
+
+        let offline_mode = self.extensions_panel.offline_mode;
+        let refreshing = self.extensions_panel.refreshing;
+
+        let mut header_right = div().flex().items_center().gap_1();
+        if offline_mode {
+            header_right = header_right.child(
+                div()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(active_line_bg)
+                    .text_color(error_color)
+                    .child("OFFLINE"),
+            );
+        }
+        header_right = header_right.child(
+            div()
+                .id("extensions-refresh")
+                .p_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.refresh_extensions_registry(cx);
+                }))
+                .child(render_icon(
+                    IconName::Refresh,
+                    13.0,
+                    if refreshing { accent } else { muted_fg },
+                )),
+        );
+
+        let header = div()
+            .h(px(28.0))
+            .w_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(border_color)
+            .text_xs()
+            .text_color(muted_fg)
+            .child("EXTENSIONS")
+            .child(header_right);
+
+        let query_display = if self.extensions_panel.search_query.is_empty()
+            && !self.extensions_search_focused
+        {
+            "Filter language packs...".to_string()
+        } else if self.extensions_search_focused {
+            format!("{}|", self.extensions_panel.search_query)
+        } else {
+            self.extensions_panel.search_query.clone()
+        };
+
+        let search_box = div()
+            .p_2()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .id("extensions-search-input")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(if self.extensions_search_focused {
+                        accent
+                    } else {
+                        border_color
+                    })
+                    .text_xs()
+                    .text_color(if self.extensions_panel.search_query.is_empty() {
+                        muted_fg
+                    } else {
+                        fg
+                    })
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.extensions_search_focused = true;
+                        this.sidebar_search_focused = false;
+                        this.git_commit_focused = false;
+                        this.terminal_focused = false;
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(query_display),
+            );
+
+        let tab_btn = |id: &'static str, label: &'static str, tab: ExtensionsFilterTab| {
+            let active = self.extensions_panel.filter_tab == tab;
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if active { active_line_bg } else { sidebar_bg })
+                .text_color(if active { accent } else { muted_fg })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.extensions_panel.filter_tab = tab;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let filter_tabs = div()
+            .h(px(26.0))
+            .w_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(border_color)
+            .text_xs()
+            .child(tab_btn("ext-tab-all", "All", ExtensionsFilterTab::All))
+            .child(tab_btn(
+                "ext-tab-installed",
+                "Installed",
+                ExtensionsFilterTab::Installed,
+            ))
+            .child(tab_btn(
+                "ext-tab-available",
+                "Available",
+                ExtensionsFilterTab::Available,
+            ));
+
+        let filtered: Vec<LanguagePackInfo> = self
+            .extensions_panel
+            .filtered_packs()
+            .into_iter()
+            .cloned()
+            .collect();
+        let count = filtered.len();
+
+        let body: AnyElement = if self.language_packs.is_none() {
+            div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(muted_fg)
+                .child("Language packs disabled in this build.")
+                .into_any_element()
+        } else if count == 0 {
+            div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(muted_fg)
+                .child("No matching language packs.")
+                .into_any_element()
+        } else {
+            let filtered_rc = Rc::new(filtered);
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "extensions-list",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                            range
+                                .filter_map(|ix| filtered_rc.get(ix).map(|p| (ix, p)))
+                                .map(|(ix, pack)| {
+                                    let pack_id = pack.id.clone();
+                                    let row_card =
+                                        render_extension_row(pack, offline_mode, &this.theme);
+
+                                    let mut actions = div()
+                                        .pr_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .flex_shrink_0();
+
+                                    match pack.state {
+                                        PackInstallState::Builtin => {
+                                            actions = actions.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(active_line_bg)
+                                                    .text_color(muted_fg)
+                                                    .child("Built-in"),
+                                            );
+                                        }
+                                        PackInstallState::Installing => {
+                                            actions = actions.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(active_line_bg)
+                                                    .text_color(accent)
+                                                    .child("Installing..."),
+                                            );
+                                        }
+                                        PackInstallState::Available | PackInstallState::Failed => {
+                                            let label = if pack.state == PackInstallState::Failed {
+                                                "Retry"
+                                            } else {
+                                                "Install"
+                                            };
+                                            let id_for_click = pack_id.clone();
+                                            let mut btn = div()
+                                                .id(("ext-install-btn", ix))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(active_line_bg)
+                                                .text_color(if offline_mode {
+                                                    muted_fg
+                                                } else {
+                                                    accent
+                                                })
+                                                .child(label);
+                                            if !offline_mode {
+                                                btn = btn.cursor_pointer().on_click(cx.listener(
+                                                    move |view, _ev, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        view.trigger_pack_install(
+                                                            id_for_click.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ));
+                                            }
+                                            actions = actions.child(btn);
+                                        }
+                                        PackInstallState::Installed => {
+                                            let id_for_click = pack_id.clone();
+                                            actions = actions.child(
+                                                div()
+                                                    .id(("ext-uninstall-btn", ix))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .bg(active_line_bg)
+                                                    .text_color(muted_fg)
+                                                    .on_click(cx.listener(
+                                                        move |view, _ev, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.trigger_pack_uninstall(
+                                                                id_for_click.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Uninstall"),
+                                            );
+                                        }
+                                        PackInstallState::UpdateAvailable => {
+                                            let id_for_update = pack_id.clone();
+                                            let id_for_uninstall = pack_id;
+                                            let mut update_btn = div()
+                                                .id(("ext-update-btn", ix))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(active_line_bg)
+                                                .text_color(if offline_mode {
+                                                    muted_fg
+                                                } else {
+                                                    accent
+                                                })
+                                                .child("Update");
+                                            if !offline_mode {
+                                                update_btn = update_btn.cursor_pointer().on_click(
+                                                    cx.listener(move |view, _ev, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        view.trigger_pack_update(
+                                                            id_for_update.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                );
+                                            }
+                                            actions = actions.child(update_btn).child(
+                                                div()
+                                                    .id(("ext-uninstall-upd-btn", ix))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .bg(active_line_bg)
+                                                    .text_color(muted_fg)
+                                                    .on_click(cx.listener(
+                                                        move |view, _ev, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.trigger_pack_uninstall(
+                                                                id_for_uninstall.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Uninstall"),
+                                            );
+                                        }
+                                    }
+
+                                    div()
+                                        .id(("extension-row", ix))
+                                        .h(px(62.0))
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .border_b_1()
+                                        .border_color(border_color)
+                                        .bg(sidebar_bg)
+                                        .child(div().flex_1().overflow_hidden().child(row_card))
+                                        .child(actions)
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(self.extensions_scroll.clone()),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(search_box)
+            .child(filter_tabs)
+            .child(body)
             .into_any_element()
     }
 
@@ -4787,6 +5523,7 @@ impl WorkspaceView {
                         this.terminal_focused = true;
                         this.sidebar_search_focused = false;
                         this.git_commit_focused = false;
+                        this.extensions_search_focused = false;
                         window.focus(&this.focus_handle);
                         cx.notify();
                     }));
@@ -5729,6 +6466,33 @@ impl WorkspaceView {
             );
         if !notice.is_empty() {
             left_status = left_status.child(format!("|  {notice}"));
+        }
+        if let Some(install_label) = self.extensions_panel.active_install_label() {
+            left_status = left_status.child(
+                div()
+                    .id("status-lang-pack-progress")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(active_line_bg)
+                    .text_color(accent)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.dock.left_visible = true;
+                        this.dock.left_tab = LeftSidebarTab::Extensions;
+                        if let Some(provider) = &this.language_packs {
+                            this.extensions_panel
+                                .set_packs(provider.list_packs(), provider.is_offline_mode());
+                        }
+                        this.save_current_session(cx);
+                        cx.notify();
+                    }))
+                    .child(render_icon(IconName::Extensions, 11.0, accent))
+                    .child(install_label),
+            );
         }
 
         let mut right_status = div().flex().items_center().gap_2p5();
