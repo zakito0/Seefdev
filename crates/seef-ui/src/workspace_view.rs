@@ -336,7 +336,9 @@ impl WorkspaceView {
                         view.append_output_log(format!("[cmd] {name}"));
                         cx.notify();
                     }
-                    CoreEvent::BufferOpened { .. } | CoreEvent::BufferClosed { .. } => {}
+                    CoreEvent::BufferOpened { .. }
+                    | CoreEvent::BufferClosed { .. }
+                    | CoreEvent::LanguagePackStatusChanged { .. } => {}
                 });
                 if is_ok.is_err() {
                     break;

@@ -129,6 +129,28 @@ impl Default for TerminalConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LanguagePacksConfig {
+    pub auto_install: bool,
+    pub offline_mode: bool,
+    pub registry_url: String,
+    pub idle_unload_secs: u64,
+}
+
+impl Default for LanguagePacksConfig {
+    fn default() -> Self {
+        Self {
+            auto_install: true,
+            offline_mode: false,
+            registry_url:
+                "https://github.com/mason-org/mason-registry/releases/latest/download/registry.json.zip"
+                    .to_string(),
+            idle_unload_secs: 300,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -137,6 +159,7 @@ pub struct Config {
     pub lsp: LspConfig,
     pub plugins: PluginConfig,
     pub terminal: TerminalConfig,
+    pub language_packs: LanguagePacksConfig,
     pub keymaps: HashMap<String, String>,
 }
 
@@ -152,6 +175,7 @@ impl Default for Config {
             lsp: LspConfig::default(),
             plugins: PluginConfig::default(),
             terminal: TerminalConfig::default(),
+            language_packs: LanguagePacksConfig::default(),
             keymaps,
         }
     }

@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod input;
+pub mod packs;
 pub mod platform;
 pub mod session;
 pub mod subsystems;
@@ -14,6 +15,7 @@ pub use config::*;
 pub use error::*;
 pub use events::*;
 pub use input::*;
+pub use packs::*;
 pub use session::*;
 pub use subsystems::*;
 pub use theme::*;
@@ -395,5 +397,88 @@ mod tests {
             None
         );
         assert!(DummyGit.commit_staged("msg").is_err());
+    }
+
+    #[test]
+    fn phase_b_language_pack_contracts_and_config_roundtrip() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.language_packs.auto_install);
+        assert!(!default_cfg.language_packs.offline_mode);
+        assert_eq!(default_cfg.language_packs.idle_unload_secs, 300);
+        assert!(
+            default_cfg
+                .language_packs
+                .registry_url
+                .contains("mason-org/mason-registry")
+        );
+        assert!(
+            default_cfg
+                .language_packs
+                .registry_url
+                .ends_with("registry.json.zip")
+        );
+
+        let partial_json = r#"{"language_packs": {"offline_mode": true}}"#;
+        let partial_cfg: Config =
+            serde_json::from_str(partial_json).expect("partial language_packs config");
+        assert!(partial_cfg.language_packs.offline_mode);
+        assert!(partial_cfg.language_packs.auto_install);
+        assert_eq!(partial_cfg.language_packs.idle_unload_secs, 300);
+        assert_eq!(
+            partial_cfg.language_packs.registry_url,
+            default_cfg.language_packs.registry_url
+        );
+
+        let manifest = LanguagePackManifest {
+            language: LanguageMeta {
+                id: "go".to_string(),
+                name: "Go".to_string(),
+                extensions: vec!["go".to_string()],
+                comment_line: Some("//".to_string()),
+            },
+            syntax: Some(SyntaxPackConfig {
+                grammar_source: Some("https://github.com/tree-sitter/tree-sitter-go".to_string()),
+                grammar_wasm_url: Some(
+                    "https://example.com/tree-sitter-go.wasm".to_string(),
+                ),
+                grammar_sha256: Some("abc123".to_string()),
+                highlights_query: Some("(identifier) @variable".to_string()),
+            }),
+            lsp: Some(LspPackConfig {
+                mason_package: Some("gopls".to_string()),
+                command: "gopls".to_string(),
+                args: vec!["serve".to_string()],
+                idle_timeout_secs: 600,
+            }),
+            dap: Some(DapPackConfig {
+                mason_package: Some("delve".to_string()),
+                adapter_type: "go".to_string(),
+            }),
+        };
+
+        let json = serde_json::to_string(&manifest).expect("serialize LanguagePackManifest");
+        let decoded: LanguagePackManifest =
+            serde_json::from_str(&json).expect("deserialize LanguagePackManifest");
+        assert_eq!(decoded, manifest);
+
+        let bus = FlumeEventBus::new();
+        let rx = bus.subscribe();
+        bus.publish(CoreEvent::LanguagePackStatusChanged {
+            pack_id: "go".to_string(),
+            state: PackInstallState::Installing,
+            message: Some("Downloading gopls...".to_string()),
+        });
+        match rx.try_recv().expect("should receive LanguagePackStatusChanged") {
+            CoreEvent::LanguagePackStatusChanged {
+                pack_id,
+                state,
+                message,
+            } => {
+                assert_eq!(pack_id, "go");
+                assert_eq!(state, PackInstallState::Installing);
+                assert_eq!(message.as_deref(), Some("Downloading gopls..."));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

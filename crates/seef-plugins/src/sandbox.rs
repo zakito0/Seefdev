@@ -98,5 +98,15 @@ pub fn serialize_core_event(event: &CoreEvent) -> serde_json::Value {
             "name": name,
             "args": args,
         }),
+        CoreEvent::LanguagePackStatusChanged {
+            pack_id,
+            state,
+            message,
+        } => serde_json::json!({
+            "type": "LanguagePackStatusChanged",
+            "pack_id": pack_id,
+            "state": state,
+            "message": message,
+        }),
     }
 }

@@ -9,8 +9,8 @@ use gpui::{
 };
 use seef_api::{
     CommandRegistry, Config, CoreEvent, Diagnostic, DiagnosticSeverity, EventBus, GitProvider,
-    GutterDiff, GutterDiffKind, HighlightSpan, LargeFileTier, LspProvider, Position, Revision,
-    SyntaxProvider, Theme, ToastLevel,
+    GutterDiff, GutterDiffKind, HighlightSpan, LargeFileTier, LspProvider, PackInstallState,
+    Position, Revision, SyntaxProvider, Theme, ToastLevel,
 };
 use seef_core::TextBuffer;
 
@@ -134,6 +134,9 @@ impl EditorView {
                     | CoreEvent::WorkspaceFileChanged { .. }
                     | CoreEvent::WorkspaceBatchChanged { .. }
                     | CoreEvent::CommandDispatched { .. } => true,
+                    CoreEvent::LanguagePackStatusChanged { state, .. } => {
+                        *state == PackInstallState::Installed
+                    }
                     CoreEvent::NotificationToast { .. } => false,
                 };
                 if !should_notify {
@@ -145,6 +148,13 @@ impl EditorView {
                     CoreEvent::GitStatusChanged { .. } | CoreEvent::BufferSaved { .. }
                 );
                 let is_edited = matches!(event, CoreEvent::BufferEdited { .. });
+                let is_pack_installed = matches!(
+                    event,
+                    CoreEvent::LanguagePackStatusChanged {
+                        state: PackInstallState::Installed,
+                        ..
+                    }
+                );
                 if this
                     .update(cx, |view, cx| {
                         if is_diag {
@@ -155,6 +165,9 @@ impl EditorView {
                         }
                         if is_git {
                             view.refresh_git_diffs_async(cx);
+                        }
+                        if is_pack_installed {
+                            view.cached_highlights = None;
                         }
                         view.event_redraw_count += 1;
                         cx.notify();

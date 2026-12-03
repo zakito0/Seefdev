@@ -32,6 +32,11 @@ pub enum CoreEvent {
     WorkspaceBatchChanged { paths: Vec<PathBuf> },
     NotificationToast { level: ToastLevel, message: String },
     CommandDispatched { name: String, args: serde_json::Value },
+    LanguagePackStatusChanged {
+        pack_id: String,
+        state: crate::PackInstallState,
+        message: Option<String>,
+    },
 }
 
 pub trait EventBus: Send + Sync {

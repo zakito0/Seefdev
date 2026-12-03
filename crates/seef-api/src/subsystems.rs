@@ -86,6 +86,9 @@ pub trait LspProvider: Send + Sync {
     fn goto_definition(&self, id: BufferId, pos: Position) -> anyhow::Result<Vec<Location>>;
     fn completions(&self, id: BufferId, pos: Position) -> anyhow::Result<Vec<CompletionItem>>;
     fn active_servers(&self) -> Vec<String>;
+    fn register_server_spec(&self, _spec: crate::DynamicLspRegistration) {}
+    fn unregister_server_spec(&self, _language_id: &str) {}
+    fn add_executable_search_dir(&self, _dir: PathBuf) {}
 }
 
 pub trait PluginHost: Send + Sync {
@@ -172,6 +175,13 @@ pub trait SyntaxProvider: Send + Sync {
         new_text: &str,
     );
     fn clear_buffer(&self, id: BufferId);
+    fn register_dynamic_language(
+        &self,
+        _reg: crate::DynamicLanguageRegistration,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn unregister_dynamic_language(&self, _language_id: &str) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
