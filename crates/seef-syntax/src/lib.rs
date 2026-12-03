@@ -1,9 +1,11 @@
+pub mod dynamic;
 pub mod folding;
 pub mod highlight;
 pub mod language;
 pub mod outline;
 pub mod parser;
 
+pub use dynamic::ResolvedLanguage;
 pub use highlight::map_spans_to_theme_colors;
 pub use language::LanguageId;
 pub use outline::extract_document_symbols;
@@ -330,5 +332,178 @@ mod tests {
         let expected_start_col = expected_end_col - "function f4999(){}".chars().count();
         assert_eq!(last.range.start, seef_api::Position { line: 0, col: expected_start_col });
         assert_eq!(last.range.end, seef_api::Position { line: 0, col: expected_end_col });
+    }
+
+    #[test]
+    fn dynamic_language_registers_extensions_highlights_and_unregisters() {
+        let engine = SyntaxEngine::new();
+        assert_eq!(engine.dynamic_language_count(), 0);
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        assert_eq!(engine.language_for_path(Path::new("demo.seeflang")), None);
+
+        engine
+            .register_native_dynamic_language(
+                "seeflang",
+                vec![".SEEFLANG".to_string(), "sfl".to_string()],
+                tree_sitter_rust::LANGUAGE.into(),
+                Some("(function_item name: (identifier) @function)\n\"fn\" @keyword".to_string()),
+            )
+            .expect("register native dynamic language");
+
+        assert_eq!(engine.dynamic_language_count(), 1);
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        assert_eq!(
+            engine.language_for_path(Path::new("demo.seeflang")).as_deref(),
+            Some("seeflang")
+        );
+        assert_eq!(
+            engine.language_for_path(Path::new("alt.SFL")).as_deref(),
+            Some("seeflang")
+        );
+
+        let src = "fn custom_fn() {\n    let x = 1;\n}\n";
+        let spans = engine.highlight_buffer(
+            BufferId(901),
+            Revision(0),
+            Some(Path::new("demo.seeflang")),
+            src,
+        );
+        assert!(spans.iter().any(|s| s.token == "keyword" && &src[s.range.clone()] == "fn"));
+        assert!(spans.iter().any(|s| s.token == "function" && &src[s.range.clone()] == "custom_fn"));
+        assert_eq!(engine.loaded_grammar_count(), 1);
+
+        let folds = engine.folding_ranges(
+            BufferId(901),
+            Revision(0),
+            Some(Path::new("demo.seeflang")),
+            src,
+        );
+        assert!(folds.iter().any(|f| f.start_line == 0 && f.end_line == 2));
+
+        engine.unregister_dynamic_language("seeflang");
+        assert_eq!(engine.dynamic_language_count(), 0);
+        assert_eq!(engine.language_for_path(Path::new("demo.seeflang")), None);
+        assert_eq!(engine.cached_revision(BufferId(901)), None);
+        assert_eq!(engine.loaded_grammar_count(), 0);
+    }
+
+    #[test]
+    fn dynamic_syntax_isolates_corrupt_wasm_and_invalid_scm_query() {
+        let engine = SyntaxEngine::new();
+
+        let err_wasm = engine.register_dynamic_language(seef_api::DynamicLanguageRegistration {
+            language_id: "badwasm".to_string(),
+            extensions: vec!["badw".to_string()],
+            wasm_bytes: Some(b"not valid wasm".to_vec()),
+            highlights_scm: None,
+        });
+        assert!(err_wasm.is_err());
+
+        let err_scm = engine.register_dynamic_language(seef_api::DynamicLanguageRegistration {
+            language_id: "badscm".to_string(),
+            extensions: vec!["bads".to_string()],
+            wasm_bytes: None,
+            highlights_scm: Some("(unclosed_node @keyword".to_string()),
+        });
+        assert!(err_scm.is_err());
+
+        let err_native_scm = engine.register_native_dynamic_language(
+            "badnativescm",
+            vec!["badns".to_string()],
+            tree_sitter_rust::LANGUAGE.into(),
+            Some("(nonexistent_node_kind_xyz) @keyword".to_string()),
+        );
+        assert!(err_native_scm.is_err());
+
+        // Valid 8-byte WASM header + corrupt body must NOT fail at registration (lazy) and must isolate cleanly on parse.
+        engine
+            .register_dynamic_language(seef_api::DynamicLanguageRegistration {
+                language_id: "corruptbody".to_string(),
+                extensions: vec!["corruptw".to_string()],
+                wasm_bytes: Some(b"\0asm\x01\0\0\0not_a_real_wasm_module".to_vec()),
+                highlights_scm: Some("(identifier) @variable".to_string()),
+            })
+            .expect("valid header defers wasm compilation until parse");
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        let corrupt_spans = engine.highlight_buffer(
+            BufferId(905),
+            Revision(0),
+            Some(Path::new("broken.corruptw")),
+            "let x = 1;",
+        );
+        assert!(corrupt_spans.is_empty());
+        assert_eq!(engine.loaded_grammar_count(), 0);
+
+        // Built-in extensions must never be shadowed by dynamic registrations.
+        engine
+            .register_native_dynamic_language(
+                "fake_rust",
+                vec!["rs".to_string()],
+                tree_sitter_c::LANGUAGE.into(),
+                None,
+            )
+            .expect("registering overlapping extension succeeds");
+        assert_eq!(
+            engine.language_for_path(Path::new("ok.rs")).as_deref(),
+            Some("rust")
+        );
+
+        // Built-in Rust highlighting still works cleanly after errors.
+        let src = "fn still_works() { let a = 1; }\n";
+        let spans = engine.highlight_buffer(
+            BufferId(902),
+            Revision(0),
+            Some(Path::new("ok.rs")),
+            src,
+        );
+        assert!(spans.iter().any(|s| s.token == "keyword"));
+        assert!(spans.iter().any(|s| s.token == "function"));
+    }
+
+    #[test]
+    fn evict_idle_grammars_unloads_unused_dynamic_grammars() {
+        let engine = SyntaxEngine::new();
+        engine
+            .register_native_dynamic_language(
+                "seeflang",
+                vec!["seeflang".to_string()],
+                tree_sitter_rust::LANGUAGE.into(),
+                Some("(function_item name: (identifier) @function)\n\"fn\" @keyword".to_string()),
+            )
+            .expect("register dynamic language");
+
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        let src = "fn reloadable() {\n    let v = 42;\n}\n";
+        let spans = engine.highlight_buffer(
+            BufferId(903),
+            Revision(0),
+            Some(Path::new("reload.seeflang")),
+            src,
+        );
+        assert!(!spans.is_empty());
+        assert_eq!(engine.loaded_grammar_count(), 1);
+        assert!(engine.is_dynamic_grammar_loaded("seeflang"));
+
+        engine.clear_buffer(BufferId(903));
+        let evicted = engine.evict_idle_grammars(Duration::ZERO);
+        assert_eq!(evicted, 1);
+        assert_eq!(engine.loaded_grammar_count(), 0);
+        assert!(!engine.is_dynamic_grammar_loaded("seeflang"));
+        assert_eq!(engine.dynamic_language_count(), 1);
+        assert_eq!(
+            engine.language_for_path(Path::new("reload.seeflang")).as_deref(),
+            Some("seeflang")
+        );
+
+        // Lazily reloads on next open.
+        let spans2 = engine.highlight_buffer(
+            BufferId(904),
+            Revision(0),
+            Some(Path::new("reload2.seeflang")),
+            src,
+        );
+        assert!(!spans2.is_empty());
+        assert_eq!(engine.loaded_grammar_count(), 1);
+        assert!(engine.is_dynamic_grammar_loaded("seeflang"));
     }
 }

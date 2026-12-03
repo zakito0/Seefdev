@@ -3,11 +3,20 @@ use std::ops::Range;
 use seef_api::{DocumentSymbol, Position, SymbolKind};
 use tree_sitter::{Node, Point, Tree};
 
+use crate::dynamic::ResolvedLanguage;
 use crate::language::LanguageId;
 
 /// Extracts a hierarchical document symbol outline from a Tree-sitter syntax tree.
 pub fn extract_document_symbols(
     lang: LanguageId,
+    tree: &Tree,
+    source: &str,
+) -> Vec<DocumentSymbol> {
+    extract_document_symbols_for_resolved(&ResolvedLanguage::Builtin(lang), tree, source)
+}
+
+pub fn extract_document_symbols_for_resolved(
+    lang: &ResolvedLanguage,
     tree: &Tree,
     source: &str,
 ) -> Vec<DocumentSymbol> {
@@ -123,13 +132,13 @@ fn extract_c_declarator_name(declarator: Option<Node<'_>>, source: &str) -> Opti
 }
 
 fn classify_symbol(
-    lang: LanguageId,
+    lang: &ResolvedLanguage,
     node: Node<'_>,
     source: &str,
     in_method_scope: bool,
 ) -> Option<(String, SymbolKind, bool)> {
     match lang {
-        LanguageId::Rust => match node.kind() {
+        ResolvedLanguage::Builtin(LanguageId::Rust) => match node.kind() {
             "struct_item" => Some((field_text(node, "name", source)?, SymbolKind::Struct, false)),
             "enum_item" => Some((field_text(node, "name", source)?, SymbolKind::Enum, false)),
             "trait_item" => Some((field_text(node, "name", source)?, SymbolKind::Trait, true)),
@@ -158,7 +167,7 @@ fn classify_symbol(
             "const_item" => Some((field_text(node, "name", source)?, SymbolKind::Constant, false)),
             _ => None,
         },
-        LanguageId::TypeScript | LanguageId::Tsx => match node.kind() {
+        ResolvedLanguage::Builtin(LanguageId::TypeScript | LanguageId::Tsx) => match node.kind() {
             "function_declaration" => {
                 Some((field_text(node, "name", source)?, SymbolKind::Function, false))
             }
@@ -173,7 +182,7 @@ fn classify_symbol(
             }
             _ => None,
         },
-        LanguageId::Python => match node.kind() {
+        ResolvedLanguage::Builtin(LanguageId::Python) => match node.kind() {
             "class_definition" => {
                 Some((field_text(node, "name", source)?, SymbolKind::Class, true))
             }
@@ -187,7 +196,7 @@ fn classify_symbol(
             }
             _ => None,
         },
-        LanguageId::C => match node.kind() {
+        ResolvedLanguage::Builtin(LanguageId::C) => match node.kind() {
             "function_definition" => {
                 let name = extract_c_declarator_name(node.child_by_field_name("declarator"), source)?;
                 Some((name, SymbolKind::Function, false))
@@ -202,11 +211,39 @@ fn classify_symbol(
             }
             _ => None,
         },
+        ResolvedLanguage::Dynamic(_) => match node.kind() {
+            "function_declaration" | "function_definition" | "function_item" => {
+                let name = field_text(node, "name", source)
+                    .or_else(|| extract_c_declarator_name(node.child_by_field_name("declarator"), source))?;
+                let kind = if in_method_scope {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                Some((name, kind, false))
+            }
+            "method_declaration" | "method_definition" => {
+                Some((field_text(node, "name", source)?, SymbolKind::Method, false))
+            }
+            "struct_declaration" | "struct_specifier" | "struct_item" | "type_declaration" => {
+                Some((field_text(node, "name", source)?, SymbolKind::Struct, false))
+            }
+            "class_declaration" | "class_definition" => {
+                Some((field_text(node, "name", source)?, SymbolKind::Class, true))
+            }
+            "interface_declaration" | "trait_item" => {
+                Some((field_text(node, "name", source)?, SymbolKind::Interface, true))
+            }
+            "enum_declaration" | "enum_specifier" | "enum_item" => {
+                Some((field_text(node, "name", source)?, SymbolKind::Enum, false))
+            }
+            _ => None,
+        },
     }
 }
 
 fn collect_children(
-    lang: LanguageId,
+    lang: &ResolvedLanguage,
     parent: Node<'_>,
     source: &str,
     converter: &mut PositionConverter<'_>,

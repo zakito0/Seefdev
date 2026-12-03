@@ -4,19 +4,20 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use seef_api::{
-    BufferId, CoreEvent, DocumentSymbol, EventBus, FoldRange, HighlightSpan,
-    MAX_LINE_HIGHLIGHT_CHARS, Revision, SyntaxProvider, TextEdit,
+    BufferId, CoreEvent, DocumentSymbol, DynamicLanguageRegistration, EventBus, FoldRange,
+    HighlightSpan, MAX_LINE_HIGHLIGHT_CHARS, Revision, SyntaxProvider, TextEdit,
 };
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-use crate::folding::collect_folding_ranges;
-use crate::highlight::collect_highlights;
+use crate::dynamic::{DynamicLanguageRegistry, ResolvedLanguage};
+use crate::folding::collect_folding_ranges_for_resolved;
+use crate::highlight::{collect_highlights, collect_highlights_with_query};
 use crate::language::LanguageId;
-use crate::outline::extract_document_symbols;
+use crate::outline::extract_document_symbols_for_resolved;
 
 #[derive(Debug)]
 struct CachedSyntaxState {
-    lang: LanguageId,
+    lang: ResolvedLanguage,
     revision: Revision,
     tree: Tree,
     highlights: Vec<HighlightSpan>,
@@ -35,6 +36,7 @@ struct ParsedOutput {
 pub struct SyntaxEngine {
     buffers: RwLock<HashMap<BufferId, CachedSyntaxState>>,
     loaded_langs: RwLock<HashSet<LanguageId>>,
+    dynamic: DynamicLanguageRegistry,
 }
 
 impl SyntaxEngine {
@@ -42,8 +44,65 @@ impl SyntaxEngine {
         Self::default()
     }
 
+    pub fn register_dynamic_language(&self, reg: DynamicLanguageRegistration) -> anyhow::Result<()> {
+        self.dynamic.register(reg)
+    }
+
+    pub fn unregister_dynamic_language(&self, language_id: &str) {
+        self.dynamic.unregister(language_id);
+        let mut guard = self.buffers.write().expect("syntax lock poisoned");
+        guard.retain(|_, state| {
+            !matches!(&state.lang, ResolvedLanguage::Dynamic(id) if id == language_id)
+        });
+    }
+
+    pub fn evict_idle_grammars(&self, idle_timeout: Duration) -> usize {
+        let (evicted_ids, any_loaded) = self.dynamic.evict_idle(idle_timeout);
+        if !evicted_ids.is_empty() {
+            let mut guard = self.buffers.write().expect("syntax lock poisoned");
+            guard.retain(|_, state| {
+                !matches!(&state.lang, ResolvedLanguage::Dynamic(id) if evicted_ids.contains(id))
+            });
+        }
+        if !any_loaded {
+            self.dynamic.reset_wasm_store_if_unused();
+        }
+        evicted_ids.len()
+    }
+
+    pub fn dynamic_language_count(&self) -> usize {
+        self.dynamic.registered_count()
+    }
+
     pub fn loaded_grammar_count(&self) -> usize {
-        self.loaded_langs.read().expect("lang lock poisoned").len()
+        self.loaded_langs.read().expect("lang lock poisoned").len() + self.dynamic.loaded_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_native_dynamic_language(
+        &self,
+        language_id: &str,
+        extensions: Vec<String>,
+        language: tree_sitter::Language,
+        highlights_scm: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.dynamic
+            .register_native(language_id, extensions, language, highlights_scm)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dynamic_grammar_loaded(&self, language_id: &str) -> bool {
+        self.dynamic.is_loaded(language_id)
+    }
+
+    fn resolve_language(&self, path: &Path) -> Option<ResolvedLanguage> {
+        if let Some(builtin) = LanguageId::from_path(path) {
+            return Some(ResolvedLanguage::Builtin(builtin));
+        }
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        self.dynamic
+            .resolve_extension(&ext)
+            .map(ResolvedLanguage::Dynamic)
     }
 
     pub fn evict_idle_buffers(&self, idle_timeout: Duration) -> usize {
@@ -97,24 +156,48 @@ impl SyntaxEngine {
         &self,
         id: BufferId,
         revision: Revision,
-        lang: LanguageId,
+        lang: ResolvedLanguage,
         text: &str,
         old_tree: Option<&Tree>,
     ) -> Option<ParsedOutput> {
-        let tree = run_isolated("tree_sitter_parse", || {
-            let mut parser = Parser::new();
-            if parser.set_language(&lang.grammar()).is_err() {
-                return None;
-            }
-            parser.parse(text, old_tree)
-        })?;
-        self.loaded_langs.write().expect("lang lock poisoned").insert(lang);
+        let (tree, highlights) = match &lang {
+            ResolvedLanguage::Builtin(builtin) => {
+                let builtin = *builtin;
+                let tree = run_isolated("tree_sitter_parse", || {
+                    let mut parser = Parser::new();
+                    if parser.set_language(&builtin.grammar()).is_err() {
+                        return None;
+                    }
+                    parser.parse(text, old_tree)
+                })?;
+                self.loaded_langs
+                    .write()
+                    .expect("lang lock poisoned")
+                    .insert(builtin);
 
-        let highlights = run_isolated("collect_highlights", || {
-            cap_highlights_per_line(text, collect_highlights(lang, &tree, text))
-        });
+                let highlights = run_isolated("collect_highlights", || {
+                    cap_highlights_per_line(text, collect_highlights(builtin, &tree, text))
+                });
+                (tree, highlights)
+            }
+            ResolvedLanguage::Dynamic(lang_id) => {
+                let loaded = self.dynamic.get_or_load(lang_id)?;
+                let tree = self.dynamic.parse(&loaded, text, old_tree)?;
+                let highlights = match loaded.query.as_deref() {
+                    Some(query) => run_isolated("collect_dynamic_highlights", || {
+                        cap_highlights_per_line(
+                            text,
+                            collect_highlights_with_query(query, &tree, text),
+                        )
+                    }),
+                    None => Vec::new(),
+                };
+                (tree, highlights)
+            }
+        };
+
         let folds = run_isolated("collect_folding_ranges", || {
-            collect_folding_ranges(lang, &tree)
+            collect_folding_ranges_for_resolved(&lang, &tree)
         });
 
         let mut guard = self.buffers.write().expect("syntax lock poisoned");
@@ -146,18 +229,22 @@ impl SyntaxEngine {
         from_cache: impl FnOnce(&CachedSyntaxState) -> T,
         from_parsed: impl FnOnce(ParsedOutput) -> T,
     ) -> T {
-        let Some(lang) = path.and_then(LanguageId::from_path) else {
+        let Some(lang) = path.and_then(|p| self.resolve_language(p)) else {
             return T::default();
         };
 
-        {
+        let cached_hit = {
             let guard = self.buffers.read().expect("syntax lock poisoned");
-            if let Some(cached) = guard.get(&id)
-                && cached.revision == revision
-                && cached.lang == lang
-            {
-                return from_cache(cached);
+            guard
+                .get(&id)
+                .filter(|cached| cached.revision == revision && cached.lang == lang)
+                .map(from_cache)
+        };
+        if let Some(hit) = cached_hit {
+            if let ResolvedLanguage::Dynamic(ref lang_id) = lang {
+                self.dynamic.touch(lang_id);
             }
+            return hit;
         }
 
         self.parse_and_cache(id, revision, lang, text, None)
@@ -274,7 +361,8 @@ fn advance_point(start: Point, inserted: &str) -> Point {
 
 impl SyntaxProvider for SyntaxEngine {
     fn language_for_path(&self, path: &Path) -> Option<String> {
-        LanguageId::from_path(path).map(|l| l.as_str().to_string())
+        self.resolve_language(path)
+            .map(|lang| lang.as_str().to_string())
     }
 
     fn highlight_buffer(
@@ -318,7 +406,7 @@ impl SyntaxProvider for SyntaxEngine {
         path: Option<&Path>,
         text: &str,
     ) -> Vec<DocumentSymbol> {
-        let Some(lang) = path.and_then(LanguageId::from_path) else {
+        let Some(lang) = path.and_then(|p| self.resolve_language(p)) else {
             return Vec::new();
         };
 
@@ -329,7 +417,12 @@ impl SyntaxProvider for SyntaxEngine {
                 && cached.lang == lang
             {
                 if let Some(symbols) = &cached.symbols {
-                    return symbols.clone();
+                    let symbols = symbols.clone();
+                    drop(guard);
+                    if let ResolvedLanguage::Dynamic(ref lang_id) = lang {
+                        self.dynamic.touch(lang_id);
+                    }
+                    return symbols;
                 }
                 Some(cached.tree.clone())
             } else {
@@ -337,15 +430,21 @@ impl SyntaxProvider for SyntaxEngine {
             }
         };
 
+        if cached_tree.is_some()
+            && let ResolvedLanguage::Dynamic(ref lang_id) = lang
+        {
+            self.dynamic.touch(lang_id);
+        }
+
         let Some(tree) = cached_tree.or_else(|| {
-            self.parse_and_cache(id, revision, lang, text, None)
+            self.parse_and_cache(id, revision, lang.clone(), text, None)
                 .map(|out| out.tree)
         }) else {
             return Vec::new();
         };
 
         let symbols = run_isolated("extract_document_symbols", || {
-            extract_document_symbols(lang, &tree, text)
+            extract_document_symbols_for_resolved(&lang, &tree, text)
         });
 
         let mut guard = self.buffers.write().expect("syntax lock poisoned");
@@ -368,7 +467,7 @@ impl SyntaxProvider for SyntaxEngine {
         edits: &[TextEdit],
         new_text: &str,
     ) {
-        let Some(lang) = path.and_then(LanguageId::from_path) else {
+        let Some(lang) = path.and_then(|p| self.resolve_language(p)) else {
             return;
         };
 
@@ -415,5 +514,13 @@ impl SyntaxProvider for SyntaxEngine {
 
     fn clear_buffer(&self, id: BufferId) {
         self.buffers.write().expect("syntax lock poisoned").remove(&id);
+    }
+
+    fn register_dynamic_language(&self, reg: DynamicLanguageRegistration) -> anyhow::Result<()> {
+        SyntaxEngine::register_dynamic_language(self, reg)
+    }
+
+    fn unregister_dynamic_language(&self, language_id: &str) {
+        SyntaxEngine::unregister_dynamic_language(self, language_id);
     }
 }

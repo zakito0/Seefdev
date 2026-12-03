@@ -1,6 +1,6 @@
 use seef_api::{ColorToken, HighlightSpan, Theme};
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{QueryCursor, Tree};
+use tree_sitter::{Query, QueryCursor, Tree};
 
 use crate::language::LanguageId;
 
@@ -74,14 +74,17 @@ pub const C_HIGHLIGHT_QUERY: &str = r#"
 "#;
 
 pub fn collect_highlights(lang: LanguageId, tree: &Tree, source: &str) -> Vec<HighlightSpan> {
-    let query = lang.highlight_query();
+    collect_highlights_with_query(lang.highlight_query(), tree, source)
+}
+
+pub fn collect_highlights_with_query(query: &Query, tree: &Tree, source: &str) -> Vec<HighlightSpan> {
     let capture_names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut captures = cursor.captures(query, tree.root_node(), source.as_bytes());
     let mut spans = Vec::new();
 
     while let Some((mat, capture_idx)) = captures.next() {
-        let cap = mat.captures[*capture_idx];
+        let cap = mat.captures()[*capture_idx];
         let range = cap.node.byte_range();
         if range.is_empty() {
             continue;

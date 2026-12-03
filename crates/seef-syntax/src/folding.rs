@@ -1,11 +1,12 @@
 use seef_api::FoldRange;
 use tree_sitter::{Node, Tree};
 
+use crate::dynamic::ResolvedLanguage;
 use crate::language::LanguageId;
 
-fn is_foldable_kind(lang: LanguageId, kind: &str) -> bool {
+fn is_foldable_kind(lang: &ResolvedLanguage, kind: &str) -> bool {
     match lang {
-        LanguageId::Rust => matches!(
+        ResolvedLanguage::Builtin(LanguageId::Rust) => matches!(
             kind,
             "function_item"
                 | "struct_item"
@@ -16,7 +17,7 @@ fn is_foldable_kind(lang: LanguageId, kind: &str) -> bool {
                 | "block"
                 | "block_comment"
         ),
-        LanguageId::TypeScript | LanguageId::Tsx => matches!(
+        ResolvedLanguage::Builtin(LanguageId::TypeScript | LanguageId::Tsx) => matches!(
             kind,
             "function_declaration"
                 | "method_definition"
@@ -26,18 +27,48 @@ fn is_foldable_kind(lang: LanguageId, kind: &str) -> bool {
                 | "object"
                 | "comment"
         ),
-        LanguageId::Python => matches!(
+        ResolvedLanguage::Builtin(LanguageId::Python) => matches!(
             kind,
             "function_definition" | "class_definition" | "if_statement" | "for_statement" | "while_statement"
         ),
-        LanguageId::C => matches!(
+        ResolvedLanguage::Builtin(LanguageId::C) => matches!(
             kind,
             "function_definition" | "struct_specifier" | "enum_specifier" | "compound_statement" | "comment"
+        ),
+        ResolvedLanguage::Dynamic(_) => matches!(
+            kind,
+            "function_declaration"
+                | "function_definition"
+                | "function_item"
+                | "method_declaration"
+                | "method_definition"
+                | "struct_declaration"
+                | "struct_specifier"
+                | "struct_item"
+                | "type_declaration"
+                | "class_declaration"
+                | "class_definition"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "enum_item"
+                | "impl_item"
+                | "trait_item"
+                | "mod_item"
+                | "block"
+                | "statement_block"
+                | "compound_statement"
+                | "object"
+                | "array"
+                | "table"
         ),
     }
 }
 
 pub fn collect_folding_ranges(lang: LanguageId, tree: &Tree) -> Vec<FoldRange> {
+    collect_folding_ranges_for_resolved(&ResolvedLanguage::Builtin(lang), tree)
+}
+
+pub fn collect_folding_ranges_for_resolved(lang: &ResolvedLanguage, tree: &Tree) -> Vec<FoldRange> {
     let mut ranges = Vec::new();
     let mut stack: Vec<Node<'_>> = vec![tree.root_node()];
 
