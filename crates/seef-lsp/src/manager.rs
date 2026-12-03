@@ -4,14 +4,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use seef_api::{
-    BufferId, CompletionItem, Diagnostic, EventBus, HoverInfo, Location, LspProvider, Position,
-    Revision,
+    BufferId, CompletionItem, Diagnostic, DynamicLspRegistration, EventBus, HoverInfo, Location,
+    LspProvider, Position, Revision,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Child;
 
 use crate::client::LspClient;
-use crate::spawn::{LspServerSpec, default_server_spec_for_path, spawn_silent_lsp_process};
+use crate::spawn::{
+    LspServerSpec, default_server_spec_for_path, spawn_silent_lsp_process_with_dirs,
+};
 
 pub type TransportFactory =
     Arc<dyn Fn(&str) -> anyhow::Result<InProcessTransport> + Send + Sync>;
@@ -31,6 +33,18 @@ struct LspManagerState {
     servers: HashMap<String, ManagedServer>,
     buffer_langs: HashMap<BufferId, (String, PathBuf)>,
     custom_transports: HashMap<String, TransportFactory>,
+    dynamic_specs: HashMap<String, LspServerSpec>,
+    dynamic_timeouts: HashMap<String, Duration>,
+    extra_search_dirs: Vec<PathBuf>,
+}
+
+fn normalize_extension(ext: &str) -> Option<String> {
+    let trimmed = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 pub struct LspManager {
@@ -57,6 +71,9 @@ impl LspManager {
                 servers: HashMap::new(),
                 buffer_langs: HashMap::new(),
                 custom_transports: HashMap::new(),
+                dynamic_specs: HashMap::new(),
+                dynamic_timeouts: HashMap::new(),
+                extra_search_dirs: Vec::new(),
             }),
         }
     }
@@ -69,6 +86,68 @@ impl LspManager {
             .insert(language_id.to_string(), factory);
     }
 
+    pub fn register_server_spec(&self, spec: DynamicLspRegistration) {
+        let mut guard = self.state.lock().expect("lsp manager lock poisoned");
+        guard
+            .dynamic_specs
+            .retain(|_, existing| existing.language_id != spec.language_id);
+        let server_spec = LspServerSpec {
+            language_id: spec.language_id.clone(),
+            program: spec.program,
+            args: spec.args,
+        };
+        for ext in spec.extensions {
+            if let Some(norm) = normalize_extension(&ext) {
+                guard.dynamic_specs.insert(norm, server_spec.clone());
+            }
+        }
+        if spec.idle_timeout_secs > 0 {
+            guard.dynamic_timeouts.insert(
+                spec.language_id,
+                Duration::from_secs(spec.idle_timeout_secs),
+            );
+        } else {
+            guard.dynamic_timeouts.remove(&spec.language_id);
+        }
+    }
+
+    pub fn unregister_server_spec(&self, language_id: &str) {
+        let removed_server = {
+            let mut guard = self.state.lock().expect("lsp manager lock poisoned");
+            guard
+                .dynamic_specs
+                .retain(|_, spec| spec.language_id != language_id);
+            guard.dynamic_timeouts.remove(language_id);
+            guard
+                .buffer_langs
+                .retain(|_, (lang, _)| lang != language_id);
+            guard.servers.remove(language_id)
+        };
+
+        if let Some(mut server) = removed_server {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.runtime.spawn(async move {
+                    server.client.shutdown().await;
+                    if let Some(child) = server._child.as_mut() {
+                        let _ = child.start_kill();
+                    }
+                });
+            } else {
+                self.runtime.block_on(server.client.shutdown());
+                if let Some(child) = server._child.as_mut() {
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+
+    pub fn add_executable_search_dir(&self, dir: PathBuf) {
+        let mut guard = self.state.lock().expect("lsp manager lock poisoned");
+        if !guard.extra_search_dirs.contains(&dir) {
+            guard.extra_search_dirs.push(dir);
+        }
+    }
+
     pub fn hibernate_idle(&self) -> Vec<String> {
         let now = Instant::now();
         let to_hibernate: Vec<(String, ManagedServer)> = {
@@ -76,7 +155,14 @@ impl LspManager {
             let idle_keys: Vec<String> = guard
                 .servers
                 .iter()
-                .filter(|(_, s)| now.duration_since(s.last_activity) >= self.idle_timeout)
+                .filter(|(lang, s)| {
+                    let timeout = guard
+                        .dynamic_timeouts
+                        .get(*lang)
+                        .copied()
+                        .unwrap_or(self.idle_timeout);
+                    now.duration_since(s.last_activity) >= timeout
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             idle_keys
@@ -97,25 +183,29 @@ impl LspManager {
     }
 
     fn ensure_server_for_path(&self, path: &Path) -> Option<(String, Arc<LspClient>)> {
-        let spec: LspServerSpec = default_server_spec_for_path(path)?;
-        let lang = spec.language_id.clone();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(normalize_extension);
 
-        {
+        let (spec, factory_opt, extra_dirs) = {
             let mut guard = self.state.lock().expect("lsp manager lock poisoned");
-            if let Some(existing) = guard.servers.get_mut(&lang) {
-                existing.last_activity = Instant::now();
-                return Some((lang, Arc::clone(&existing.client)));
-            }
-        }
+            let spec = ext
+                .as_deref()
+                .and_then(|e| guard.dynamic_specs.get(e).cloned())
+                .or_else(|| default_server_spec_for_path(path))?;
 
-        let factory_opt = {
-            self.state
-                .lock()
-                .expect("lsp manager lock poisoned")
-                .custom_transports
-                .get(&lang)
-                .cloned()
+            if let Some(existing) = guard.servers.get_mut(&spec.language_id) {
+                existing.last_activity = Instant::now();
+                return Some((spec.language_id, Arc::clone(&existing.client)));
+            }
+
+            let factory_opt = guard.custom_transports.get(&spec.language_id).cloned();
+            let extra_dirs = guard.extra_search_dirs.clone();
+            (spec, factory_opt, extra_dirs)
         };
+
+        let lang = spec.language_id.clone();
 
         let (client, child_opt) = if let Some(factory) = factory_opt {
             let transport = factory(&lang).ok()?;
@@ -127,7 +217,7 @@ impl LspManager {
             );
             (c, None)
         } else {
-            let mut child = spawn_silent_lsp_process(&spec).ok()?;
+            let mut child = spawn_silent_lsp_process_with_dirs(&spec, &extra_dirs).ok()?;
             let stdout = child.stdout.take()?;
             let stdin = child.stdin.take()?;
             let c = LspClient::connect_streams(
@@ -258,5 +348,17 @@ impl LspProvider for LspManager {
             .collect();
         names.sort();
         names
+    }
+
+    fn register_server_spec(&self, spec: DynamicLspRegistration) {
+        LspManager::register_server_spec(self, spec);
+    }
+
+    fn unregister_server_spec(&self, language_id: &str) {
+        LspManager::unregister_server_spec(self, language_id);
+    }
+
+    fn add_executable_search_dir(&self, dir: PathBuf) {
+        LspManager::add_executable_search_dir(self, dir);
     }
 }

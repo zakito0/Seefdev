@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -9,6 +10,20 @@ pub struct LspServerSpec {
     pub language_id: String,
     pub program: String,
     pub args: Vec<String>,
+}
+
+impl LspServerSpec {
+    pub fn new(
+        language_id: impl Into<String>,
+        program: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            language_id: language_id.into(),
+            program: program.into(),
+            args,
+        }
+    }
 }
 
 pub fn default_server_spec_for_path(path: &Path) -> Option<LspServerSpec> {
@@ -38,8 +53,30 @@ pub fn default_server_spec_for_path(path: &Path) -> Option<LspServerSpec> {
     }
 }
 
+pub fn resolve_server_executable_in_env(
+    program: &str,
+    path_env: Option<&OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(found) = platform::find_executable_in_paths(program, path_env) {
+        return Some(found);
+    }
+    if extra_dirs.is_empty() {
+        return None;
+    }
+    let joined = std::env::join_paths(extra_dirs).ok()?;
+    platform::find_executable_in_paths(program, Some(joined.as_os_str()))
+}
+
+pub fn resolve_server_executable_with_dirs(
+    program: &str,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    resolve_server_executable_in_env(program, std::env::var_os("PATH").as_deref(), extra_dirs)
+}
+
 pub fn resolve_server_executable(program: &str) -> Option<PathBuf> {
-    platform::find_executable(program)
+    resolve_server_executable_with_dirs(program, &[])
 }
 
 pub fn build_silent_lsp_command(executable: &Path, args: &[String]) -> Command {
@@ -56,10 +93,17 @@ pub fn build_silent_lsp_command(executable: &Path, args: &[String]) -> Command {
     cmd
 }
 
-pub fn spawn_silent_lsp_process(spec: &LspServerSpec) -> anyhow::Result<Child> {
-    let exe = resolve_server_executable(&spec.program)
+pub fn spawn_silent_lsp_process_with_dirs(
+    spec: &LspServerSpec,
+    extra_dirs: &[PathBuf],
+) -> anyhow::Result<Child> {
+    let exe = resolve_server_executable_with_dirs(&spec.program, extra_dirs)
         .ok_or_else(|| anyhow::anyhow!("LSP executable not found on PATH: {}", spec.program))?;
     let mut cmd = build_silent_lsp_command(&exe, &spec.args);
     let child = cmd.spawn()?;
     Ok(child)
+}
+
+pub fn spawn_silent_lsp_process(spec: &LspServerSpec) -> anyhow::Result<Child> {
+    spawn_silent_lsp_process_with_dirs(spec, &[])
 }
