@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/seef-api",
+    "crates/seef-core",
+    "crates/seef-syntax",
+    "crates/seef-workspace",
+    "crates/seef-lsp",
+    "crates/seef-term",
+    "crates/seef-git",
+    "crates/seef-plugins",
+    "crates/seef-ui",
+    "crates/seef-app",
+    "crates/seef-packs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+seef-api = { path = "crates/seef-api" }
+seef-core = { path = "crates/seef-core" }
+seef-syntax = { path = "crates/seef-syntax" }
+seef-workspace = { path = "crates/seef-workspace" }
+seef-lsp = { path = "crates/seef-lsp" }
+seef-term = { path = "crates/seef-term" }
+seef-git = { path = "crates/seef-git" }
+seef-plugins = { path = "crates/seef-plugins" }
+seef-ui = { path = "crates/seef-ui" }
+seef-packs = { path = "crates/seef-packs" }
+
+gpui = "0.2"
+ropey = "1.6"
+flume = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "process", "sync", "time"] }
+rayon = "1.10"
+tree-sitter = "0.27"
+streaming-iterator = "0.1"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-c = "0.23"
+lsp-types = "0.97"
+url = "2"
+portable-pty = "0.8"
+alacritty_terminal = "0.24"
+gix = { version = "0.68", default-features = false, features = ["revision", "status", "index", "blob-diff"] }
+similar = "2"
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+wat = "1"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+notify = "7"
+trash = "5"
+tokio-util = "0.7"
+toml = "0.8"
+lasso = { version = "0.7", features = ["multi-threaded"] }
+directories = "6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+ureq = "3"
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
