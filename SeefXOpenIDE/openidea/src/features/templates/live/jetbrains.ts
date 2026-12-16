@@ -9,7 +9,7 @@ export interface JetBrainsTemplateImport {
   skipped: string[];
   /** Malformed XML files; their templates are not imported. */
   invalid: string[];
-  /** Expressions preserved for editing but not evaluated by OpenIDEA. */
+  /** Expressions preserved for editing but not evaluated by SeefDev. */
   unsupported: string[];
 }
 
@@ -20,7 +20,7 @@ const normalize = (name: string) =>
     .toLowerCase()
     .replace(/[\s_-]+/g, "");
 
-/** JetBrains context names that cover more than one OpenIDEA file type. */
+/** JetBrains context names that cover more than one SeefDev file type. */
 const CONTEXT_ALIASES: Record<string, readonly string[]> = {
   "c/c++": ["c", "cpp"],
   "c++": ["cpp"],
@@ -84,7 +84,7 @@ function variable(element: Element, label: string, unsupported: string[]): Templ
   const out: TemplateVariable = { name };
   if (expression !== undefined) out.expression = expression;
   if (defaultValue !== null) out.defaultValue = defaultValue;
-  // IDEA stops at every variable by default; OpenIDEA's inverse skips a produced value.
+  // IDEA stops at every variable by default; SeefDev's inverse skips a produced value.
   if (element.getAttribute("alwaysStopAt") === "false") out.skipIfDefined = true;
   if (expression) {
     for (const call of unsupportedExpressionFunctions(expression)) unsupported.push(`${label} › ${name}: ${call}`);

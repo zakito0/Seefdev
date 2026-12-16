@@ -261,7 +261,7 @@ describe("macOS user font resolver", () => {
   it("loads an unavailable family once across primary, fallback and UI, including regular/bold/italic", async () => {
     const { fonts, invoke, registered, load } = await resolver(false);
     const family = fonts.monoFontFamily("JetBrainsMono Nerd Font Mono");
-    expect(family).toContain('"OpenIDEA User Font 0", "JetBrainsMono Nerd Font Mono"');
+    expect(family).toContain('"SeefDev User Font 0", "JetBrainsMono Nerd Font Mono"');
     fonts.uiFontFamily("jetbrainsmono nerd font mono");
     fonts.monoFontFamily("Inter", "JetBrainsMono Nerd Font Mono");
     await fonts.fontsLoaded(family, 14);
@@ -287,9 +287,9 @@ describe("macOS user font resolver", () => {
     const { fonts, invoke, registered } = await resolver(false);
     const family = fonts.uiFontFamily("Inter", "Maple Mono NF CN");
     expect(family).toBe(
-      '"Inter", "Inter Variable", "OpenIDEA User Font 0", "Maple Mono NF CN", var(--ui-platform-fonts, var(--ui-system-fonts))',
+      '"Inter", "Inter Variable", "SeefDev User Font 0", "Maple Mono NF CN", var(--ui-platform-fonts, var(--ui-system-fonts))',
     );
-    expect(fonts.monoFontFamily("Inter", "Maple Mono NF CN")).toContain('"OpenIDEA User Font 0"');
+    expect(fonts.monoFontFamily("Inter", "Maple Mono NF CN")).toContain('"SeefDev User Font 0"');
     await fonts.fontsLoaded(family, 13);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("user_font_data", {
       family: "Maple Mono NF CN",
@@ -328,7 +328,7 @@ describe("macOS user font resolver", () => {
   it("loads only the first installed Nerd Font for UI icons, proportional faces first", async () => {
     const { fonts, invoke } = await resolver(false);
     const installed = ["Inter", "JetBrainsMono Nerd Font Mono", "jetbrainsmono nerd font propo"];
-    expect(fonts.uiIconFaces(installed)).toEqual(['"OpenIDEA User Font 0"', '"JetBrainsMono Nerd Font Propo"']);
+    expect(fonts.uiIconFaces(installed)).toEqual(['"SeefDev User Font 0"', '"JetBrainsMono Nerd Font Propo"']);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("user_font_data", {
       family: "JetBrainsMono Nerd Font Propo",
     });

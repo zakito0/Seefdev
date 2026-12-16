@@ -592,7 +592,7 @@ CalcTest > fails() FAILED
   });
 
   it("keeps the parentheses of Kotlin and Spock test names", () => {
-    // As Gradle reports Kotlin tests named in backticks and Spock features, and as OpenIDEA's
+    // As Gradle reports Kotlin tests named in backticks and Spock features, and as SeefDev's
     // JUnit runner reports a Kotlin test (by its method name alone).
     const r = results(
       jvmParser(),

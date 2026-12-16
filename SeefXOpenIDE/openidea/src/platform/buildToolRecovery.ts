@@ -11,7 +11,7 @@ export function buildToolRecovery(message: string) {
     };
     return { body: message, actions: [settings] };
   }
-  // Debugging on an SSH run target whose interpreter has no debugpy: OpenIDEA's copy is uploaded there.
+  // Debugging on an SSH run target whose interpreter has no debugpy: SeefDev's copy is uploaded there.
   if (message.startsWith("debugpy is not installed")) {
     const install = { label: tx("Install debugpy"), run: () => void executeAction("tools.install", "debugpy") };
     return { body: message, actions: [install] };

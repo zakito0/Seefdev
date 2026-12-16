@@ -125,11 +125,11 @@ fn ask_restart() -> bool {
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let text = wide(
-        "The Windows web engine stopped unexpectedly, so OpenIDEA's windows can no longer respond.\n\n\
-         Choose OK to restart OpenIDEA and recover the interface. This restarts all OpenIDEA windows; \
+        "The Windows web engine stopped unexpectedly, so SeefDev's windows can no longer respond.\n\n\
+         Choose OK to restart SeefDev and recover the interface. This restarts all SeefDev windows; \
          unsaved edits may be lost.",
     );
-    let title = wide("OpenIDEA");
+    let title = wide("SeefDev");
     // SAFETY: both strings are NUL-terminated and outlive the call; no owner window.
     let answer = unsafe {
         MessageBoxW(
@@ -147,7 +147,7 @@ fn restart(app: &AppHandle) {
     // answer, so restart through Tauri's native exit path.
     app.request_restart();
     std::thread::sleep(RESTART_GRACE);
-    tracing::error!("the event loop did not restart OpenIDEA; restarting the process");
+    tracing::error!("the event loop did not restart SeefDev; restarting the process");
     tauri::process::restart(&app.env());
 }
 

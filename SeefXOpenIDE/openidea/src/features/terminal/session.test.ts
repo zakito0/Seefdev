@@ -146,7 +146,7 @@ describe("Run Highlighted Command", () => {
     const sent = () => ipc.commands.termWrite.mock.calls.map((c) => c[1] as string);
     return { session, shell, sent };
   };
-  const PROMPT = "\x1b]133;OpenIDEA;Env;VIRTUAL_ENV=/repo/.venv\x07$ \x1b]133;B\x07";
+  const PROMPT = "\x1b]133;SeefDev;Env;VIRTUAL_ENV=/repo/.venv\x07$ \x1b]133;B\x07";
 
   it("clears the shell's line, then runs the command with the terminal's folder and environment", async () => {
     const execute = vi.fn(() => true);
@@ -267,7 +267,7 @@ describe("terminal clear output", () => {
       await output("\x1b[Hrepaint\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K");
       expect(session.term.buffer.active.baseY).toBeGreaterThan(0);
       expect(session.term.buffer.active.getLine(0)?.translateToString(true)).toBe("old-1");
-      await output("\x1b]133;OpenIDEA;ClearScrollback\x07\x1b[H\x1b[2Jnew prompt");
+      await output("\x1b]133;SeefDev;ClearScrollback\x07\x1b[H\x1b[2Jnew prompt");
       expect(session.term.buffer.active.baseY).toBe(0);
       expect(session.term.buffer.active.getLine(0)?.translateToString(true)).toBe("new prompt");
     } finally {
@@ -280,7 +280,7 @@ describe("terminal clear output", () => {
     try {
       const output = await start(session);
       await output(Array.from({ length: 8 }, () => "PS /repo> \r\n").join(""));
-      await output("\x1b]133;OpenIDEA;ClearScrollback\x07\x1b[HPS /repo> \x1b[K");
+      await output("\x1b]133;SeefDev;ClearScrollback\x07\x1b[HPS /repo> \x1b[K");
       const lines = Array.from({ length: session.term.buffer.active.length }, (_, i) =>
         session.term.buffer.active.getLine(i)?.translateToString(true),
       );
@@ -296,7 +296,7 @@ describe("terminal clear output", () => {
     try {
       const output = await start(session);
       await write(session, "old-1\r\nold-2\r\nold-3\r\nold-4\r\nold-5\r\n");
-      await output("\x1b[H\x1b]133;OpenIDEA;Clear");
+      await output("\x1b[H\x1b]133;SeefDev;Clear");
       await output("Scrollback\x07\x1b[2J" + Array.from({ length: 12 }, (_, i) => `new-${i}\r\n`).join(""));
       const lines = Array.from({ length: session.term.buffer.active.length }, (_, i) =>
         session.term.buffer.active.getLine(i)?.translateToString(true),

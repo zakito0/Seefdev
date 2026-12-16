@@ -30,7 +30,7 @@ async function getGhToolInfo(): Promise<ToolInfo | null> {
 }
 
 /**
- * Installs `gh` into OpenIDEA's managed tools directory. Resolves to `true` when
+ * Installs `gh` into SeefDev's managed tools directory. Resolves to `true` when
  * `gh` is available afterwards, or `false` if cancelled or not installed.
  * Propagates errors when running directly (the `tools.install` action reports
  * its own errors via notifications).

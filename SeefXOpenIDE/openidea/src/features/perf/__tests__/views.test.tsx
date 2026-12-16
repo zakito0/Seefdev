@@ -41,7 +41,7 @@ const metrics: AppMetrics = {
 describe("perf views", () => {
   it("renders memory details", () => {
     render(<MemoryDetails metrics={metrics} />);
-    const openidea = screen.getByRole("group", { name: "OpenIDEA" });
+    const openidea = screen.getByRole("group", { name: "SeefDev" });
     expect(openidea.textContent).toContain("360 MB");
     expect(openidea.textContent).toContain("Web content");
     expect(openidea.textContent).toContain("300 MB");
@@ -63,7 +63,7 @@ describe("perf views", () => {
     expect(screen.getByTitle("PID 20 · 2 processes")).toBeTruthy();
   });
 
-  it("ends language servers and processes, never OpenIDEA's own", async () => {
+  it("ends language servers and processes, never SeefDev's own", async () => {
     const calls: [string, unknown][] = [];
     mockIPC((cmd, args) => {
       calls.push([cmd, args]);

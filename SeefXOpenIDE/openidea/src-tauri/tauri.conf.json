@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenIDEA",
+  "productName": "SeefDev",
   "version": "0.1.57",
   "identifier": "ai.l0ng.openidea",
   "build": {
@@ -14,14 +14,14 @@
       {
         "label": "main",
         "create": false,
-        "title": "OpenIDEA",
+        "title": "SeefDev",
         "width": 1440,
         "height": 900,
         "minWidth": 400,
         "minHeight": 500,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "backgroundColor": "#E9EAEE",
+        "backgroundColor": "#141517",
         "dragDropEnabled": true
       }
     ],
@@ -35,10 +35,10 @@
     "createUpdaterArtifacts": true,
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "category": "DeveloperTool",
-    "copyright": "Copyright © 2026 OpenIDEA contributors",
+    "copyright": "Copyright © 2026 SeefDev contributors",
     "license": "Apache-2.0",
-    "shortDescription": "An open-source IDE inspired by IntelliJ IDEA",
-    "longDescription": "OpenIDEA is an open-source IDE inspired by IntelliJ IDEA. Not affiliated with JetBrains.",
+    "shortDescription": "SeefDev — High-performance native IDE",
+    "longDescription": "SeefDev is a fast, native desktop IDE built in Rust.",
     "macOS": {
       "entitlements": "./Entitlements.plist",
       "minimumSystemVersion": "11.0"

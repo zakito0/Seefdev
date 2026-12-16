@@ -1,7 +1,7 @@
 /**
- * JetBrains inspection profiles (`inspection/*.xml`) → OpenIDEA's. `Default` updates the
+ * JetBrains inspection profiles (`inspection/*.xml`) → SeefDev's. `Default` updates the
  * `Default` profile; any other profile becomes an IDE-level copy of the same name. Only
- * inspections OpenIDEA has a counterpart for are carried over; the rest are listed.
+ * inspections SeefDev has a counterpart for are carried over; the rest are listed.
  */
 import {
   BUILTIN_INSPECTIONS,
@@ -18,7 +18,7 @@ import {
   type InspectionOverride,
 } from "@/platform/inspections";
 
-/** JetBrains inspection short name → OpenIDEA inspection id. */
+/** JetBrains inspection short name → SeefDev inspection id. */
 const BY_SHORT_NAME = new Map<string, string>([
   ["SpellCheckingInspection", SPELLING_INSPECTION],
   ["PyPackageRequirementsInspection", PYTHON_REQUIREMENTS_INSPECTION],

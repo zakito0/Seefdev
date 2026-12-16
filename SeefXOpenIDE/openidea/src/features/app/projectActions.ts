@@ -61,7 +61,7 @@ async function exportSettings() {
   const path = await save({
     title: "Export Settings",
     defaultPath: "openidea-settings.json",
-    filters: [{ name: "OpenIDEA settings", extensions: ["json"] }],
+    filters: [{ name: "SeefDev settings", extensions: ["json"] }],
   });
   if (!path) return;
   try {
@@ -82,7 +82,7 @@ async function importSettings() {
   const picked = await open({
     title: "Import Settings",
     multiple: false,
-    filters: [{ name: "OpenIDEA or JetBrains settings", extensions: ["json", "zip"] }],
+    filters: [{ name: "SeefDev or JetBrains settings", extensions: ["json", "zip"] }],
   });
   const path = Array.isArray(picked) ? picked[0] : picked;
   if (!path) return;

@@ -1,6 +1,6 @@
 /**
  * JetBrains option names (as the IDE writes them to `options/editor.xml` and
- * `codestyles/*.xml`) and the OpenIDEA settings of the same meaning. Each entry
+ * `codestyles/*.xml`) and the SeefDev settings of the same meaning. Each entry
  * carries the label the option has in Settings, for the import confirmation.
  */
 

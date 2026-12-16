@@ -79,7 +79,7 @@ export function activate(): () => void {
       confirm({
         title: tx("Stop Remote Backend"),
         message: tx(
-          "The backend of another OpenIDEA build, for example the one from before an upgrade, still has this project open, so this build can't open it. Stop that backend and open the project? Its terminals, runs and agent sessions end, and changes it hasn't saved are lost.",
+          "The backend of another SeefDev build, for example the one from before an upgrade, still has this project open, so this build can't open it. Stop that backend and open the project? Its terminals, runs and agent sessions end, and changes it hasn't saved are lost.",
         ),
         ok: tx("Stop Backend and Open"),
         icon: "warning",

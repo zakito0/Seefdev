@@ -181,7 +181,7 @@ it("reports malformed template XML without losing existing templates", async () 
   expect(notify).toHaveBeenCalledWith(
     expect.objectContaining({
       level: "warning",
-      title: "No settings OpenIDEA can import were found",
+      title: "No settings SeefDev can import were found",
       body: "templates/Python.xml",
     }),
   );

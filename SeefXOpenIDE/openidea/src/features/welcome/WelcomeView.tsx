@@ -10,7 +10,7 @@ import { stageLabel, useConnectDialog } from "@/features/remote-dev/model";
 import { Icon, IconButton, Menu, ProgressBar, Spinner, type MenuItem, Button, T } from "@/ui";
 import { useSettingsPages } from "@/workbench/contributions";
 import { ErrorBoundary, Slot } from "@/workbench/ErrorBoundary";
-import logo from "@/assets/openidea-logo.png";
+import logo from "@/assets/seefdev-logo.png";
 import { CustomizePage } from "./CustomizePage";
 import { ProjectsPage } from "./ProjectsPage";
 import { loadRecent, useRecent } from "./recent";
@@ -171,7 +171,7 @@ export function WelcomeView() {
           <img className={styles.logo} src={logo} alt="" draggable={false} />
           <span className={styles.brandText}>
             <span className={styles.appName}>
-              <T>OpenIDEA</T>
+              <T>SeefDev</T>
             </span>
             {version && <span className={styles.version}>{version}</span>}
           </span>

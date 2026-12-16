@@ -137,13 +137,13 @@ describe("DuckDB data sources", () => {
       global: false,
       kind: "protocol" as const,
       message: "command db_approve_ducklake_source is not available remotely",
-      expected: "Update the remote OpenIDEA server to save DuckLake data sources.",
+      expected: "Update the remote SeefDev server to save DuckLake data sources.",
     },
     {
       global: true,
       kind: "protocol" as const,
       message: "command db_approve_ducklake_source is not available remotely",
-      expected: "Update the remote OpenIDEA server to save DuckLake data sources.",
+      expected: "Update the remote SeefDev server to save DuckLake data sources.",
     },
     {
       global: false,

@@ -1024,7 +1024,7 @@ export function SourceDialog({
         e.kind === "protocol" &&
         e.message === "command db_approve_ducklake_source is not available remotely";
       const text = unsupported
-        ? tx("Update the remote OpenIDEA server to save DuckLake data sources.")
+        ? tx("Update the remote SeefDev server to save DuckLake data sources.")
         : e instanceof Error
           ? e.message
           : String(e);

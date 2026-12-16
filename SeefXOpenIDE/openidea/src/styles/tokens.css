@@ -60,55 +60,55 @@ html[data-os="windows"] {
   --splash-offset: 38px;
   --splash-progress-duration: 4s;
   --splash-progress-easing: cubic-bezier(0.1, 0.7, 0.3, 1);
-  /* surfaces */
-  --bg-app: #191a1c;
-  --bg-elev: #212326;
-  --bg-popup: #26282c;
-  --bg-floating-toolbar: #33353b;
-  --bg-hover: #2e2f30;
-  --bg-selected: #2a4371;
-  --bg-selected-strong: #2e4d89;
-  --bg-current-line: #1f2024;
-  --bg-debug-line: #2a5091;
+  /* surfaces (SeefDev Obsidian & Amber) */
+  --bg-app: #121316;
+  --bg-elev: #18191d;
+  --bg-popup: #202227;
+  --bg-floating-toolbar: #2b2d34;
+  --bg-hover: #26282e;
+  --bg-selected: #3d2b12;
+  --bg-selected-strong: #523814;
+  --bg-current-line: #17181c;
+  --bg-debug-line: #3f2d14;
   --bg-breakpoint-line: #3b2425;
-  --bg-backdrop: #26282c;
-  --bg-input: #191a1c;
+  --bg-backdrop: #1b1c20;
+  --bg-input: #121316;
 
   /* lines */
-  --border: #26282c;
-  --border-popup: #33353b;
-  --border-strong: #40434a;
-  --border-window: #40434a;
+  --border: #22242a;
+  --border-popup: #2e3139;
+  --border-strong: #3b3e47;
+  --border-window: #3b3e47;
   --control-off: #5f6269;
 
   /* text */
-  --fg-strong: #dfe1e5;
-  --fg-emphasis: #d1d3d9;
-  --fg: #d1d3d9;
-  --fg-secondary: #9fa2a8;
-  --fg-muted: #8c8f95;
-  --fg-subtle: #73767c;
-  --fg-faint: #5f6269;
-  --fg-gutter: #4b5059;
-  --fg-icon: #ced0d6;
+  --fg-strong: #f2efe9;
+  --fg-emphasis: #e2dfd8;
+  --fg: #dad6ce;
+  --fg-secondary: #a5a19a;
+  --fg-muted: #8e8a83;
+  --fg-subtle: #75726c;
+  --fg-faint: #5f5d58;
+  --fg-gutter: #4e4d49;
+  --fg-icon: #d4d0c8;
 
-  /* accent (PyCharm brand blue; the appearance setting can override it) */
-  --accent: #3871e1;
-  --link: #71a1fe;
-  --link-hover: #92b7ff;
+  /* accent (SeefDev Amber & Gold; the appearance setting can override it) */
+  --accent: #f59e0b;
+  --link: #fbbf24;
+  --link-hover: #fde68a;
 
-  /* charts (IDEA's first series colour) */
-  --chart-series: #e07a7c;
-  --chart-series-secondary: #d59637;
+  /* charts */
+  --chart-series: #f59e0b;
+  --chart-series-secondary: #fb7185;
 
   /* status */
   --danger: #f57e84;
-  --warning: #d59637;
+  --warning: #fbbf24;
   --success: #6db083;
-  /* Database tree: the dot on a connected data source (IDEA paints it vivid green with a thin ring). */
+  /* Database tree: the dot on a connected data source. */
   --db-connected: #2fe02f;
   --db-connected-ring: #1d6b1d;
-  --info: #548af7;
+  --info: #f59e0b;
 
   /* vcs (FILESTATUS_* / gutter *_LINES_COLOR) */
   --vcs-modified: #70aeff;
@@ -437,7 +437,7 @@ html[data-os="windows"] {
   --bg-control-hover: #33353b;
   --bg-active: #40434a;
   --bg-scrim: rgba(0, 0, 0, 0.45);
-  --fg-on-accent: #ffffff;
+  --fg-on-accent: #121316;
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
   --bg-log-current-branch: color-mix(in srgb, var(--accent) 8%, var(--bg-app));
   --accent-hover: color-mix(in srgb, var(--accent) 86%, var(--fg-strong));
@@ -456,9 +456,9 @@ html[data-os="windows"] {
   --z-tooltip: 1200;
   --dur-slow: 220ms;
 
-  /* PyCharm "Islands" contract */
-  --bg-frame: #26282c;
-  --bg-island: #191a1c;
+  /* SeefDev "Islands" contract */
+  --bg-frame: #1b1c20;
+  --bg-island: #121316;
   --island-gap: 6px;
   --island-radius: 10px;
   /* Tree.border "4,12,4,12" left/right: the island gap sits outside the island, so the tree
@@ -468,29 +468,29 @@ html[data-os="windows"] {
   --bg-stripe-hover: #ffffff17;
   --bg-stripe-selected: #ffffff29;
   --bg-stripe-selected-active: var(--accent);
-  --fg-stripe-selected-active: #ffffff;
-  --fg-stripe-label: #9fa2a8;
+  --fg-stripe-selected-active: var(--fg-on-accent);
+  --fg-stripe-label: #a5a19a;
   --fs-stripe-label: 11px;
   --stripe-button-w: 58px;
-  --bg-tab-selected: #233558;
-  --border-tab-selected: #2e4d89;
-  --bg-tab-selected-inactive: #26282c;
-  --border-tab-selected-inactive: #40434a;
+  --bg-tab-selected: #2d2111;
+  --border-tab-selected: #b45309;
+  --bg-tab-selected-inactive: #202227;
+  --border-tab-selected-inactive: #3b3e47;
   --bg-tab-hover: #ffffff17;
-  --border-editor-tabs: #26282c;
-  --bg-tree-selected: #2a4371;
-  --bg-tree-selected-inactive: #33353b;
+  --border-editor-tabs: #1b1c20;
+  --bg-tree-selected: #3d2b12;
+  --bg-tree-selected-inactive: #2b2d34;
   --bg-tree-hover: #ffffff10;
   /* IDEA's "Tests" file colour (FileColor.Green), derived so every theme gets a matching tint. */
   --bg-file-tests: color-mix(in srgb, var(--success) 14%, var(--bg-island));
   --bg-list-selected: var(--bg-tree-selected);
   --bg-toolbar-hover: #ffffff17;
   --bg-toolbar-pressed: #ffffff29;
-  --bg-toolbar-selected: #2e4d89;
-  --bg-toolbar-selected-hover: #2f5eb9;
+  --bg-toolbar-selected: #4d3514;
+  --bg-toolbar-selected-hover: #664618;
   --bg-button-primary: var(--accent);
   --bg-button-primary-hover: var(--accent-hover);
-  --fg-button-primary: #ffffff;
+  --fg-button-primary: var(--fg-on-accent);
   --bg-button: transparent;
   --border-button: #40434a;
   --bg-field: #191a1c;
@@ -597,45 +597,45 @@ html[data-os="windows"] {
  * and change bars sit below WCAG AA on white (see contrast.test.ts).
  */
 :root[data-theme="light"] {
-  /* surfaces */
+  /* surfaces (SeefDev Warm Ivory & Amber) */
   --bg-app: #ffffff;
-  --bg-elev: #f7f8f9;
+  --bg-elev: #f8f6f2;
   --bg-popup: #ffffff;
   --bg-floating-toolbar: #ffffff;
-  --bg-hover: #ededed;
-  --bg-selected: #d0dffe;
-  --bg-selected-strong: #bdd3ff;
-  --bg-current-line: #f5f8fe;
-  --bg-debug-line: #d4e2ff;
+  --bg-hover: #ebe7df;
+  --bg-selected: #fde6c4;
+  --bg-selected-strong: #fcd7a1;
+  --bg-current-line: #fdfaf4;
+  --bg-debug-line: #fde8c8;
   --bg-breakpoint-line: #faeae6;
-  --bg-backdrop: #e9eaee;
+  --bg-backdrop: #f2efe9;
   --bg-input: #ffffff;
 
   /* lines */
-  --border: #e9eaee;
-  --border-popup: #d1d3d9;
-  --border-strong: #d1d3d9;
-  --border-window: #d1d3d9;
-  --control-off: #c3c5cb;
+  --border: #e8e3da;
+  --border-popup: #d6d0c5;
+  --border-strong: #cdc6ba;
+  --border-window: #cdc6ba;
+  --control-off: #c3c0b8;
 
   /* text */
   --fg-strong: #000000;
   --fg-emphasis: #000000;
   --fg: #000000;
-  --fg-secondary: #5f6269;
-  --fg-muted: #6c707e;
-  --fg-subtle: #73767c;
-  --fg-faint: #9fa2a8;
-  --fg-gutter: #aeb3c2;
-  --fg-icon: #6c707e;
+  --fg-secondary: #5c5852;
+  --fg-muted: #69645e;
+  --fg-subtle: #736e67;
+  --fg-faint: #9e988f;
+  --fg-gutter: #ada79e;
+  --fg-icon: #69645e;
 
   /* accent */
-  --accent: #3871e1;
-  --link: #2f5eb9;
-  --link-hover: #2e4d89;
+  --accent: #a1410b;
+  --link: #a1410b;
+  --link-hover: #7c2d12;
 
   /* charts */
-  --chart-series: #d9686a;
+  --chart-series: #d97706;
   --chart-series-secondary: #b55e12;
 
   /* status */
@@ -644,7 +644,7 @@ html[data-os="windows"] {
   --success: #338555;
   --db-connected: #00ff00;
   --db-connected-ring: #5b995b;
-  --info: #3871e1;
+  --info: #a1410b;
 
   /* vcs */
   --vcs-modified: #0033b3;
@@ -851,25 +851,25 @@ html[data-os="windows"] {
   --shadow-balloon: 0 8px 24px rgba(0, 0, 0, 0.14);
 
   /* Islands contract */
-  --bg-frame: #e9eaee;
+  --bg-frame: #f2efe9;
   --bg-island: #ffffff;
   --bg-stripe-hover: #00000012;
   --bg-stripe-selected: #00000020;
   --fg-stripe-selected-active: #ffffff;
-  --fg-stripe-label: #5f6269;
-  --bg-tab-selected: #e3ebfe;
-  --border-tab-selected: #a7c5ff;
-  --bg-tab-selected-inactive: #e9eaee;
-  --border-tab-selected-inactive: #d1d3d9;
+  --fg-stripe-label: #5c5852;
+  --bg-tab-selected: #fef3e2;
+  --border-tab-selected: #d97706;
+  --bg-tab-selected-inactive: #f2efe9;
+  --border-tab-selected-inactive: #d6d0c5;
   --bg-tab-hover: #00000012;
-  --border-editor-tabs: #e9eaee;
-  --bg-tree-selected: #d0dffe;
-  --bg-tree-selected-inactive: #e9eaee;
+  --border-editor-tabs: #f2efe9;
+  --bg-tree-selected: #fde6c4;
+  --bg-tree-selected-inactive: #ebe7df;
   --bg-tree-hover: #00000008;
   --bg-toolbar-hover: #00000012;
   --bg-toolbar-pressed: #00000020;
-  --bg-toolbar-selected: #d0dffe;
-  --bg-toolbar-selected-hover: #bdd3ff;
+  --bg-toolbar-selected: #fde6c4;
+  --bg-toolbar-selected-hover: #fcd7a1;
   --bg-button-primary-hover: var(--accent-hover);
   --fg-button-primary: #ffffff;
   --bg-button: #ffffff;
@@ -922,10 +922,10 @@ html[data-os="windows"] {
   --bg-floating-toolbar: #1a1b1e;
   --floating-toolbar-opacity: 100%;
   --bg-hover: #1c1e22;
-  --bg-selected: #1f3a73;
-  --bg-selected-strong: #2a4b8f;
+  --bg-selected: #4a320d;
+  --bg-selected-strong: #614210;
   --bg-current-line: #131418;
-  --bg-debug-line: #1b2c52;
+  --bg-debug-line: #3d290b;
   --bg-breakpoint-line: #3a1c1f;
   --bg-backdrop: #1a1b1e;
   --bg-input: #000000;
@@ -946,9 +946,9 @@ html[data-os="windows"] {
   --fg-gutter: #8b8e95;
   --fg-icon: #e3e4e8;
 
-  --accent: #8fb3ff;
-  --link: #a7c5ff;
-  --link-hover: #d0dffe;
+  --accent: #fbbf24;
+  --link: #fcd34d;
+  --link-hover: #fef08a;
 
   --chart-series: #ff9b9f;
   --chart-series-secondary: #f2c55c;
@@ -958,7 +958,7 @@ html[data-os="windows"] {
   --success: #8ec39d;
   --db-connected: #5cf05c;
   --db-connected-ring: #2b7a2b;
-  --info: #92b7ff;
+  --info: #fbbf24;
 
   --vcs-modified: #92c3ff;
   --vcs-added: #8ed694;
@@ -1146,19 +1146,19 @@ html[data-os="windows"] {
   --bg-stripe-selected: #ffffff38;
   --fg-stripe-selected-active: #000000;
   --fg-stripe-label: #ccced3;
-  --bg-tab-selected: #1f3a73;
-  --border-tab-selected: #8fb3ff;
+  --bg-tab-selected: #4a320d;
+  --border-tab-selected: #fbbf24;
   --bg-tab-selected-inactive: #26282c;
   --border-tab-selected-inactive: #6f737a;
   --bg-tab-hover: #ffffff24;
   --border-editor-tabs: #45474d;
-  --bg-tree-selected: #1f3a73;
+  --bg-tree-selected: #4a320d;
   --bg-tree-selected-inactive: #33353b;
   --bg-tree-hover: #ffffff1a;
   --bg-toolbar-hover: #ffffff24;
   --bg-toolbar-pressed: #ffffff38;
-  --bg-toolbar-selected: #2a4b8f;
-  --bg-toolbar-selected-hover: #3560b0;
+  --bg-toolbar-selected: #614210;
+  --bg-toolbar-selected-hover: #785214;
   --bg-button-primary-hover: var(--accent-hover);
   --fg-button-primary: #000000;
   --bg-button: transparent;

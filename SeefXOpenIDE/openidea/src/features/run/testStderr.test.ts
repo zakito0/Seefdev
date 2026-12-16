@@ -19,7 +19,7 @@ import { useProject } from "@/platform/project";
 import { provideToolWindowService, type ToolWindowService } from "@/workbench/contributions";
 import { runtime, startRun } from "./store";
 
-// OpenIDEA's JUnit runner and Gradle's test init script report through the same service messages.
+// SeefDev's JUnit runner and Gradle's test init script report through the same service messages.
 const gradle = {
   id: "gradle:test",
   name: "test",

@@ -148,7 +148,7 @@ it("creates and opens the include file, then saves it and resumes with the branc
   );
 });
 
-it("adds only missing OpenIDEA patterns and lets closing the include tab cancel the draft", async () => {
+it("adds only missing SeefDev patterns and lets closing the include tab cancel the draft", async () => {
   exists = true;
   content = ".env.local\n/.openidea/settings.toml\n";
   act(() => showNewWorktree({ repo: "/source" }));

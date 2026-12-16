@@ -2,7 +2,7 @@
  * Subversion Working Copies Information, as IntelliJ's `CopiesPanel` / `WorkingCopyInfoPanel`:
  * a Refresh toolbar at the left; per working copy, sorted by path, its path in bold, then URL,
  * Format (with Change), Depth (with Fix), External / Switched and Working copy root, and the
- * links Cleanup, Configure Branches and Merge From…, one per row. OpenIDEA's own links follow.
+ * links Cleanup, Configure Branches and Merge From…, one per row. SeefDev's own links follow.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";

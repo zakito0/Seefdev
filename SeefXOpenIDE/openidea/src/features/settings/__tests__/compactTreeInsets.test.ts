@@ -1,7 +1,7 @@
 /// <reference types="node" />
 /**
  * Compact mode must match JetBrains' Islands `*.compact` theme keys
- * (ManyIslandsDark.theme.json). In OpenIDEA the metrics live in two tokens.css
+ * (ManyIslandsDark.theme.json). In SeefDev the metrics live in two tokens.css
  * blocks: `:root` holds the normal value, `:root[data-compact]` the compact
  * override, and components read them through `var(--…, fallback)`. Swing `arc`
  * is a diameter, so the radii here are half of the theme's arc.

@@ -6,13 +6,13 @@
 /* Not on html: the canvas then takes body's (themed) background, which a fast resize shows before relayout. */
 body,
 .splash {
-  background: var(--bg-frame, var(--boot-frame, #e9eaee));
+  background: var(--bg-frame, var(--boot-frame, #f3f0ea));
 }
 :root[data-theme="dark"] :is(body, .splash) {
-  background: var(--bg-frame, var(--boot-frame, #26282c));
+  background: var(--bg-frame, var(--boot-frame, #141517));
 }
 :root:is([data-theme="dark-hc"], [data-theme="dark"][data-contrast="high"]) :is(body, .splash) {
-  background: var(--bg-frame, var(--boot-frame, #1a1b1e));
+  background: var(--bg-frame, var(--boot-frame, #0e0f11));
 }
 .splash {
   position: fixed;
@@ -44,13 +44,18 @@ body,
   color: var(--fg-muted, var(--boot-fg, #8c8f95));
 }
 .splash-logo {
-  width: var(--splash-logo-size, 56px);
-  height: var(--splash-logo-size, 56px);
+  width: var(--splash-logo-size, 64px);
+  height: var(--splash-logo-size, 64px);
+  border-radius: 14px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.35);
 }
-/* 15px Inter: 2048 units per em, the line box from ascender to descender. */
 .splash-wordmark {
-  width: 73.2px;
-  height: 18.15px;
+  font: 600 16px / 1.2 var(--font-ui, "Inter", system-ui, -apple-system, sans-serif);
+  letter-spacing: 0.02em;
+  color: var(--fg-strong, #f2efe9);
+}
+:root[data-theme="light"] .splash-wordmark {
+  color: var(--fg-strong, #1c1917);
 }
 .splash-bar {
   width: var(--splash-bar-width, 120px);
@@ -65,7 +70,7 @@ body,
 .splash-bar > i {
   display: block;
   height: 100%;
-  background: var(--boot-accent, var(--accent, #3871e1));
+  background: var(--boot-accent, var(--accent, #f59e0b));
   transform-origin: left;
   animation: splash-fill var(--splash-progress-duration, 4s)
     var(--splash-progress-easing, cubic-bezier(0.1, 0.7, 0.3, 1)) both;

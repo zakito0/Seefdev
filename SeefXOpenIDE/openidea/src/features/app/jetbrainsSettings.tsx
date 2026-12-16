@@ -1,7 +1,7 @@
 /**
  * Import Settings… with a JetBrains `settings.zip`: maps the archive's colour
  * schemes, keymaps, fonts, tabs and indents, live templates, inspection profiles, plugins, and the editor /
- * general options OpenIDEA has to settings writes, after a confirmation listing
+ * general options SeefDev has to settings writes, after a confirmation listing
  * them. Only keys present in the archive are written (JetBrains leaves defaults
  * out). The rest is listed as not imported.
  */
@@ -233,7 +233,7 @@ export async function planJetBrainsImport(
   }
   if (importedKeymaps.size) {
     plan.writes.push(["customKeymaps", keymaps]);
-    // The active keymap is stored per operating system; a bundled one keeps OpenIDEA's choice.
+    // The active keymap is stored per operating system; a bundled one keeps SeefDev's choice.
     const os = { macos: "mac", windows: "windows", linux: "linux", web: "" }[guessOs()];
     const active = options(bundle.files[`options/${os}/keymap.xml`], "KeymapManager", "active_keymap").get("");
     const id = importedKeymaps.get(active ?? "");
@@ -422,7 +422,7 @@ export async function planJetBrainsImport(
     const plugins = planJetBrainsPlugins(bundle.files["installed.txt"], bundle.files["disabled_plugins.txt"]);
     plan.plugins = plugins;
     if (plugins.vim) plan.rows.push({ label: tx("Enable Vim emulation"), value: onOff(true) });
-    if (plugins.builtIn.length) plan.rows.push({ label: tx("Built into OpenIDEA"), value: plugins.builtIn.join(", ") });
+    if (plugins.builtIn.length) plan.rows.push({ label: tx("Built into SeefDev"), value: plugins.builtIn.join(", ") });
     for (const name of plugins.disabled) plan.skipped.push(tx`${name} (disabled)`);
   }
   return plan;
@@ -464,12 +464,12 @@ function Summary({ plan, pending }: { plan: JetBrainsImportPlan; pending?: Promi
           {tx("Not imported:")} {left.join(", ")}
         </div>
       )}
-      {unknown.length > 0 && <div>{tx`Not available in OpenIDEA (${unknown.length}): ${unknown.join(", ")}.`}</div>}
+      {unknown.length > 0 && <div>{tx`Not available in SeefDev (${unknown.length}): ${unknown.join(", ")}.`}</div>}
       {unmapped.length > 0 && (
-        <div>{tx`Inspections without an equivalent in OpenIDEA (${unmapped.length}): ${unmapped.join(", ")}.`}</div>
+        <div>{tx`Inspections without an equivalent in SeefDev (${unmapped.length}): ${unmapped.join(", ")}.`}</div>
       )}
       {plugins.length > 0 && (
-        <div>{tx`Plugins without a counterpart in OpenIDEA (${plugins.length}): ${plugins.join(", ")}.`}</div>
+        <div>{tx`Plugins without a counterpart in SeefDev (${plugins.length}): ${plugins.join(", ")}.`}</div>
       )}
       {unsupported && <div>{tx`Unsupported template expressions (kept as text, not evaluated): ${unsupported}.`}</div>}
       {pending && (
@@ -517,7 +517,7 @@ export async function importJetBrainsSettings(path: string) {
     const details = [...plan.invalid, ...(plan.liveTemplates?.skipped ?? [])].join(", ");
     notifications().notify({
       level: "warning",
-      title: "No settings OpenIDEA can import were found",
+      title: "No settings SeefDev can import were found",
       body: details || undefined,
       key: "app.settingsImport",
     });

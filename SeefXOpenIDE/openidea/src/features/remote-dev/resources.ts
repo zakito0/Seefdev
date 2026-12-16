@@ -4,7 +4,7 @@
  * Background polling while the status bar pill is at rest asks `host_metrics(false)`
  * (O(1) kernel counters, no process scan) so the 60s sparklines stay warm at
  * negligible cost; opening the dashboard upgrades polling to `host_metrics(true)`
- * to attribute OpenIDEA's remote processes and top external host processes.
+ * to attribute SeefDev's remote processes and top external host processes.
  */
 import { create } from "zustand";
 import {

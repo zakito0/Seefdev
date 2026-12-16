@@ -5,7 +5,7 @@ import { IDEA_ACTIONS } from "@/platform/ideaActions";
 import { readSourcedFiles } from "../rcFile";
 
 const RC = `
-" OpenIDEA vimrc
+" SeefDev vimrc
 set textwidth=100 nopcre
 set ideajoin surround
 let mapleader = " "
@@ -187,7 +187,7 @@ describe("ideavimrc parsing", () => {
 });
 
 describe(":action ids", () => {
-  it("maps IdeaVim ids to OpenIDEA ids and passes our own ids through", () => {
+  it("maps IdeaVim ids to SeefDev ids and passes our own ids through", () => {
     expect(resolveActionId("GotoDeclaration")).toBe("navigate.declaration");
     expect(resolveActionId("ReformatCode")).toBe("code.reformat");
     expect(resolveActionId("FindInPath")).toBe("find.inPath");

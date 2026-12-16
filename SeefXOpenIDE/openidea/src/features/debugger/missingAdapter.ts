@@ -29,7 +29,7 @@ const DELVE_TOO_OLD = /Version of Delve is too old for Go version go([\d.]+)/;
 
 /**
  * A C/C++ launch found neither lldb-dap, CodeLLDB nor a GDB with DAP on its host (ide-dap
- * `native::NO_NATIVE_DEBUGGER`, typical of a Linux remote). CodeLLDB is the one OpenIDEA
+ * `native::NO_NATIVE_DEBUGGER`, typical of a Linux remote). CodeLLDB is the one SeefDev
  * installs; the same launch then falls back to it.
  */
 const NO_NATIVE_DEBUGGER = "No C/C++ debugger found";
@@ -66,7 +66,7 @@ export function missingAdapter(adapter: string, e: unknown): MissingAdapter | nu
     return {
       tool: entry.tool,
       title: entry.title,
-      body: `${e.message}. OpenIDEA can install a private copy that every Python interpreter uses for debugging.`,
+      body: `${e.message}. SeefDev can install a private copy that every Python interpreter uses for debugging.`,
     };
   }
   if (!e.message.startsWith(`debug adapter \`${adapter}\` not found`)) return null;

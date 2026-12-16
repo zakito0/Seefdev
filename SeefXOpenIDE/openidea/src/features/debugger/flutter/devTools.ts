@@ -74,7 +74,7 @@ export function devToolsUrl(
   window: Pick<DevToolsWindow, "page" | "hide">,
   { uri, embedded }: { uri?: string; embedded?: DevToolsLook },
 ): string {
-  const query = new URLSearchParams({ ide: "OpenIDEA" });
+  const query = new URLSearchParams({ ide: "SeefDev" });
   if (embedded) {
     query.set("embedMode", window.hide ? "many" : "one");
     if (window.hide) query.set("hide", window.hide);

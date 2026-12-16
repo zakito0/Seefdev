@@ -21,17 +21,19 @@ import { resolveTokenColor, toHex } from "@/platform/cssColor";
 import type { SelectOption } from "@/ui";
 
 export type ThemeSetting = ThemeChoiceId | "system";
-/** PyCharm's brand blue: the accent both Islands themes ship with. */
-export const DEFAULT_ACCENT = "#3871e1";
-/** Accent presets (Settings › Appearance, Welcome › Customize); the first is the Islands default. */
+/** SeefDev's brand amber: the accent both Obsidian/Light themes ship with. */
+export const DEFAULT_ACCENT = "#f59e0b";
+/** Accent presets (Settings › Appearance, Welcome › Customize); the first is the SeefDev default. */
 export const ACCENT_PRESETS = [
-  { value: DEFAULT_ACCENT, label: "Blue" },
+  { value: DEFAULT_ACCENT, label: "Amber" },
+  { value: "#eab308", label: "Gold" },
+  { value: "#ea580c", label: "Ember" },
   { value: "#24a394", label: "Teal" },
   { value: "#955ae0", label: "Purple" },
-  { value: "#e08855", label: "Orange" },
+  { value: "#3871e1", label: "Cobalt" },
 ] as const;
-/** Accents that mean "use the theme's own" (the current default and the pre-Islands one). */
-const THEME_ACCENTS = new Set([DEFAULT_ACCENT, "#8fa5d6"]);
+/** Accents that mean "use the theme's own" (SeefDev defaults and legacy defaults). */
+const THEME_ACCENTS = new Set([DEFAULT_ACCENT, "#b45309", "#3871e1", "#8fa5d6"]);
 
 /** Session override used when settings can't be persisted (no backend). */
 export const useThemeOverride = create<{ theme: ThemeSetting | null }>(() => ({ theme: null }));

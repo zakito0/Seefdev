@@ -45,7 +45,7 @@ export const SETTINGS_SYNC_PAGE: PageSpec = {
           kind: "text",
           key: "settingsSync.repository",
           label: "Repository URL",
-          hint: "A Git repository only you can read and write. A secret Gist's clone URL works too, but anyone with its link can read it. Git signs in with your own credentials; OpenIDEA stores none.",
+          hint: "A Git repository only you can read and write. A secret Gist's clone URL works too, but anyone with its link can read it. Git signs in with your own credentials; SeefDev stores none.",
         },
         {
           kind: "toggle",

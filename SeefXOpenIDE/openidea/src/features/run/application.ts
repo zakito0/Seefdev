@@ -2,7 +2,7 @@
  * IDEA-style "Application" run configurations for Java / Kotlin main classes
  * (Spring Boot applications get their own kind), the module a source file
  * belongs to, and test configurations scoped to one class or method: through Maven / Gradle,
- * or for JUnit 5 in a Maven module, OpenIDEA's own runner (Settings › Maven › Run tests using).
+ * or for JUnit 5 in a Maven module, SeefDev's own runner (Settings › Maven › Run tests using).
  */
 import type { RunConfig } from "@/platform/ipc";
 import { CLASSPATH, JUNIT_RUNNER_MAIN, TEST_CLASSPATH, jvmModuleDir, parseJavaArgs } from "@/platform/javaLaunch";
@@ -84,17 +84,17 @@ export function jvmTestConfig(fileConfig: RunConfig, className: string, method: 
   return null;
 }
 
-/** A JUnit test file (JUnit 5 Jupiter, JUnit 4 or JUnit 3): OpenIDEA's runner handles all of them, TestNG goes to Maven. */
+/** A JUnit test file (JUnit 5 Jupiter, JUnit 4 or JUnit 3): SeefDev's runner handles all of them, TestNG goes to Maven. */
 const JUNIT_IMPORT = /^\s*import\s+(?:static\s+)?(?:org\.junit\.|junit\.framework\.)/m;
 
-/** Settings › Build Tools › Maven › Run tests using: OpenIDEA (the default), not Surefire. */
+/** Settings › Build Tools › Maven › Run tests using: SeefDev (the default), not Surefire. */
 export function runsJunitInIde(fileConfig: RunConfig, content: string | undefined): boolean {
   if (fileConfig.kind !== "maven" || !content || !JUNIT_IMPORT.test(content)) return false;
   return useProject.getState().settings?.languages?.java?.maven?.runTestsUsing !== "maven";
 }
 
 /**
- * A test class (`method` unset) or method run by OpenIDEA's JUnit Platform runner on the module's
+ * A test class (`method` unset) or method run by SeefDev's JUnit Platform runner on the module's
  * test classpath, like IDEA's JUnit configurations: `java -ea -cp ${testClasspath} <runner> Class#method`.
  * Its working directory is the module's, as Surefire's.
  */
@@ -117,7 +117,7 @@ export function junitRunnerConfig(
   };
 }
 
-/** A configuration run by OpenIDEA's JUnit runner (its arguments after the main class select the tests). */
+/** A configuration run by SeefDev's JUnit runner (its arguments after the main class select the tests). */
 export function isJunitRunner(config: Pick<RunConfig, "kind" | "args">): boolean {
   return config.kind === "application" && parseJavaArgs(config.args).mainClass === JUNIT_RUNNER_MAIN;
 }

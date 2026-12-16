@@ -32,7 +32,7 @@ export function serviceMessage(line: string): ServiceMessage | null {
 /**
  * Console text of a run reporting through service messages: the messages feed the test tree. With
  * `testOutput`, a test's own stdout / stderr (`testStdOut`, `testStdErr`) and its failure are shown in
- * the console too, so the run reads like the program's output with no test selected (OpenIDEA's JUnit
+ * the console too, so the run reads like the program's output with no test selected (SeefDev's JUnit
  * runner and the Gradle init script report them only through these messages), `testStdErr` as stderr.
  */
 export class TeamcityOutput extends TestStdout {

@@ -560,7 +560,7 @@ export const commands = {
 	/**
 	 *  "Clear caches": drops syntax trees and EditorConfig files of the window's
 	 *  project, shrinks the in-memory index and compacts its on-disk cache.
-	 *  Ends a process OpenIDEA started (a row of the memory breakdown) and its
+	 *  Ends a process SeefDev started (a row of the memory breakdown) and its
 	 *  children; its owner (language server, run, terminal) sees it exit. Returns
 	 *  false for a process that isn't ours.
 	 */
@@ -2123,7 +2123,7 @@ export const commands = {
 "replaceLocal" | 
 /**  This machine's settings replace the repository's. */
 "replaceRemote" | null, interactive: boolean) => typedError<SettingsSyncOutcome_Serialize, IdeError>(__TAURI_INVOKE("settings_sync_now", { storage, mode, interactive })),
-	/**  When a balloon is shown and OpenIDEA is unfocused, mirror it to the OS. */
+	/**  When a balloon is shown and SeefDev is unfocused, mirror it to the OS. */
 	showSystemNotification: (title: string, body: string) => typedError<null, IdeError>(__TAURI_INVOKE("show_system_notification", { title, body })),
 	/**
 	 *  Misspelt words in the comments, string literals and declared names of

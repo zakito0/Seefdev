@@ -126,7 +126,7 @@ describe("Vim engine", () => {
     }
   });
 
-  it(":action runs OpenIDEA actions by IdeaVim or OpenIDEA id", async () => {
+  it(":action runs SeefDev actions by IdeaVim or SeefDev id", async () => {
     const view = makeView();
     _handleEx(view, "action GotoDeclaration");
     _handleEx(view, "action code.reformat");

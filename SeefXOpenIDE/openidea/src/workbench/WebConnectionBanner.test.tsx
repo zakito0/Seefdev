@@ -39,7 +39,7 @@ describe("WebConnectionBanner", () => {
 
     const banner = screen.getByRole("status");
     expect(banner.hasAttribute("data-web-superseded")).toBe(true);
-    expect(banner.textContent).toContain("This OpenIDEA session is open in another browser tab.");
+    expect(banner.textContent).toContain("This SeefDev session is open in another browser tab.");
 
     fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     expect(takeOverSpy).toHaveBeenCalledTimes(1);

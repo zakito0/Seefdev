@@ -19,7 +19,7 @@ afterEach(() => {
 it("surfaces module evaluation errors before React is available", () => {
   window.dispatchEvent(new ErrorEvent("error", { error: new SyntaxError("Invalid regular expression") }));
   expect(document.getElementById("splash")).toBeNull();
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("OpenIDEA could not start");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("SeefDev could not start");
   expect(document.querySelector("textarea")?.value).toContain("Invalid regular expression");
   expect(document.querySelector("textarea")?.value).toContain(navigator.userAgent);
 });
@@ -195,7 +195,7 @@ it("uses Chinese boot text without loading the application catalog", () => {
   vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN");
   new Function(boot)();
   window.dispatchEvent(new ErrorEvent("error", { message: "failure" }));
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("OpenIDEA 无法启动");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("SeefDev 无法启动");
 });
 
 it("confirms a successful copy", async () => {

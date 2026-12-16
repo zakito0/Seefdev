@@ -157,11 +157,11 @@ export interface SessionOptions {
 const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
 /** Bracketed paste and the alternate screen: DEC private modes of a program that reads the keyboard itself. */
 const INPUT_MODES = new Set([47, 1047, 1049, 2004]);
-const CLEAR_SCROLLBACK_MARKER = "\x1b]133;OpenIDEA;ClearScrollback\x07";
+const CLEAR_SCROLLBACK_MARKER = "\x1b]133;SeefDev;ClearScrollback\x07";
 /** Shell integration binds this key to clearing the command line, in emacs and vi modes alike. */
 const CLEAR_LINE_KEY = "\x1b[9999~";
-/** `OSC 133;OpenIDEA;Env;NAME=value` at each prompt: the shell's `PATH` and Python environment. */
-const ENV_MARK = "OpenIDEA;Env;";
+/** `OSC 133;SeefDev;Env;NAME=value` at each prompt: the shell's `PATH` and Python environment. */
+const ENV_MARK = "SeefDev;Env;";
 const REPORTED_ENV = new Set(["PATH", "VIRTUAL_ENV", "CONDA_PREFIX"]);
 
 let audio: AudioContext | null = null;

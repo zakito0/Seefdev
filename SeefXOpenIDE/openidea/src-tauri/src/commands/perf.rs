@@ -227,7 +227,7 @@ pub struct ClearCachesResult {
 
 /// "Clear caches": drops syntax trees and EditorConfig files of the window's
 /// project, shrinks the in-memory index and compacts its on-disk cache.
-/// Ends a process OpenIDEA started (a row of the memory breakdown) and its
+/// Ends a process SeefDev started (a row of the memory breakdown) and its
 /// children; its owner (language server, run, terminal) sees it exit. Returns
 /// false for a process that isn't ours.
 #[desktop_command(trust = trusted)]

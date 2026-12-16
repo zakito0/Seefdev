@@ -133,7 +133,7 @@ describe("remote resources widget and dashboard", () => {
     expect(metricCalls).toBe(0);
   });
 
-  it("polls via remote_invoke, opens the dashboard and ends only OpenIDEA child processes", async () => {
+  it("polls via remote_invoke, opens the dashboard and ends only SeefDev child processes", async () => {
     const remoteCalls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
     useProject.setState((s) => ({
       project: s.project

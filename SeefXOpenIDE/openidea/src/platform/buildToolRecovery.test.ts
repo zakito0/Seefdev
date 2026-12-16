@@ -67,8 +67,8 @@ it("explains a plugin prefix Maven cannot resolve offline and links Maven settin
   expect(executeAction).toHaveBeenCalledWith("file.settings", "build.maven");
 });
 
-it("offers OpenIDEA's debugpy when an SSH target's interpreter has none", () => {
-  const message = "debugpy is not installed for python3 on me@box. Install OpenIDEA's copy";
+it("offers SeefDev's debugpy when an SSH target's interpreter has none", () => {
+  const message = "debugpy is not installed for python3 on me@box. Install SeefDev's copy";
   const result = buildToolRecovery(message);
   expect(result.body).toBe(message);
   result.actions[0]!.run();
